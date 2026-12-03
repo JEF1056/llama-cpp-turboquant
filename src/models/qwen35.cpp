@@ -688,7 +688,6 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
         ggml_tensor * proj_cur = ggml_view_2d(ctx0, proj_all, proj_all->ne[0], 1, proj_all->nb[1], (size_t) n_catchup*proj_all->nb[1]);
 
         ggml_tensor * logits_all = nullptr;
-        ggml_tensor * h_all      = nullptr;
 
         for (int64_t j = 0; j < n_chain; ++j) {
             ggml_tensor * cur_j = build_block(proj_cur, n_catchup + j, 1);
@@ -703,7 +702,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
 
             static const int64_t n_sub_env = [] {
                 const char * env = getenv("LLAMA_SPEC_CHAIN_SUB");
-                return env != nullptr ? atoll(env) : 32768;
+                return env != nullptr ? atoll(env) : 0;
             }();
 
             ggml_tensor * logits_j;
@@ -727,17 +726,12 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
             ggml_tensor * out_j = ggml_concat(ctx0, id_f, p_j, 0);
 
             logits_all = logits_all == nullptr ? out_j : ggml_concat(ctx0, logits_all, out_j, 1);
-            h_all      = h_all      == nullptr ? h_next_j : ggml_concat(ctx0, h_all, h_next_j, 1);
 
             if (j + 1 < n_chain) {
                 ggml_tensor * tok_j = ggml_get_rows(ctx0, tok_embd_w, id_j);
                 proj_cur = build_proj(tok_j, h_next_j);
             }
         }
-
-        cb(h_all, "h_nextn", -1);
-        res->t_h_nextn = h_all;
-        ggml_build_forward_expand(gf, h_all);
 
         ggml_build_forward_expand(gf, ggml_view_1d(ctx0, inp_out_ids, inp_out_ids->ne[0], 0));
 
