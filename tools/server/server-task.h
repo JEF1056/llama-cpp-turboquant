@@ -160,6 +160,7 @@ struct server_task {
     std::vector<raw_buffer> cli_files;
 
     server_task_type type;
+    mutable bool     stream_header_sent = false;
 
     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
     struct slot_action {

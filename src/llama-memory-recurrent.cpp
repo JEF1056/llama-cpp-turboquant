@@ -233,8 +233,10 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
 
             // partial rollback via per-token snapshot index (bounded by n_rs_seq), or (gdn_replay)
             // via a pending replay of the last `rollback` ingredient-ring steps.
+            // Accumulate any unconsumed rollback from an earlier seq_rm before llama_decode() ran.
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
-                const llama_pos rollback = cell.pos - (p0 - 1);
+                const llama_pos pending  = gdn_replay ? (llama_pos) replay_len[seq_id] : (llama_pos) rs_idx[seq_id];
+                const llama_pos rollback = pending + (cell.pos - (p0 - 1));
                 if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
                     if (gdn_replay) {
                         replay_len[seq_id] = (uint32_t) rollback;
@@ -249,6 +251,10 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
                 tail_id = -1;
+                set_rs_idx(seq_id, 0);
+                if (gdn_replay && (size_t) seq_id < replay_len.size()) {
+                    replay_len[seq_id] = 0;
+                }
             }
         }
     } else {
@@ -1130,6 +1136,12 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         uint32_t cell_id = head + i;
         // make sure the recurrent states will keep their restored state
         cells[cell_id].src = cell_id;
+        for (llama_seq_id s : cells[cell_id].seq_id) {
+            set_rs_idx(s, 0);
+            if (gdn_replay && (size_t) s < replay_len.size()) {
+                replay_len[s] = 0;
+            }
+        }
     }
 
     return true;

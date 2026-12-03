@@ -682,7 +682,10 @@ struct parser_executor {
             }
 
             if (match == common_trie::PARTIAL_MATCH) {
-                // Found a partial match extending to end of input, return everything before it
+                // Found a partial match extending to end of input; wait for more input in lenient mode so sequence parsers do not enter closing tags prematurely
+                if (ctx.is_lenient()) {
+                    return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, pos);
+                }
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
             }
 

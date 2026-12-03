@@ -287,9 +287,10 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
 }
 
 server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+    std::unique_lock<std::mutex> lock(mutex_results);
 
+    while (true) {
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
@@ -298,12 +299,16 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return nullptr;
+        }
+
+        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
             std::terminate(); // we cannot return here since the caller is HTTP code
         }
-        if (cr_res == std::cv_status::timeout) {
+        if (cr_res == std::cv_status::timeout || std::chrono::steady_clock::now() >= deadline) {
             return nullptr;
         }
     }

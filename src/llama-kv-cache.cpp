@@ -347,7 +347,15 @@ llama_kv_cache::llama_kv_cache(
     // a process that constructs caches for more than one type_v in turn (e.g.
     // llama-bench sweeping --cache-type-v) must not have the first
     // construction's mode silently pin the strategy for every later one.
-    const int kv_adaptive_mode = llama_kv_cache_turbo_layer_adaptive_mode(type_v, hparams.n_layer());
+    uint32_t kv_stream_layer_count = 0;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (hparams.has_kv(il) && (!filter || filter(il))) {
+            ++kv_stream_layer_count;
+        }
+    }
+    // Skip Boundary V q8_0 promotion on 1-layer MTP draft caches so --cache-type-v-draft is honored
+    const int kv_adaptive_mode = llama_kv_cache_turbo_layer_adaptive_mode(
+            type_v, kv_stream_layer_count < 8 ? kv_stream_layer_count : hparams.n_layer());
     if (kv_adaptive_mode != 0 && kv_stream_stage_bytes != 0 && !hparams.no_alloc) {
         throw std::runtime_error("block KV streaming (--kv-stream-arena-mib) requires uniform KV types across all layers; TURBO_LAYER_ADAPTIVE is not supported");
     }
@@ -363,13 +371,8 @@ llama_kv_cache::llama_kv_cache(
     ggml_backend_dev_t kv_stream_dev = nullptr;
     ggml_backend_buffer_type_t kv_stream_buft = nullptr;
     bool kv_stream_fallback_warned = false;
-    uint32_t kv_stream_layer_count = 0;
-    if (kv_stream_stage_bytes != 0) {
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            if (hparams.has_kv(il) && (!filter || filter(il))) {
-                ++kv_stream_layer_count;
-            }
-        }
+    if (kv_stream_stage_bytes == 0) {
+        kv_stream_layer_count = 0;
     }
 
     for (uint32_t il = 0; il < n_layer; il++) {

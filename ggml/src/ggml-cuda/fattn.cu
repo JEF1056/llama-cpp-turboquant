@@ -3354,6 +3354,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
+                const bool turbo_in_smem = (Q->ne[0] == 256 && V->ne[0] == 256 && gqa_opt_applies &&
+                    (K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO2_0) &&
+                    (V->type == GGML_TYPE_TURBO2_0 || V->type == GGML_TYPE_TURBO4_0));
+                if (turbo_in_smem) {
+                    return BEST_FATTN_KERNEL_MMA_F16;
+                }
+                auto is_turbo_kv = [](ggml_type t) {
+                    return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
+                           t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
+                };
+                if (is_turbo_kv(K->type) || is_turbo_kv(V->type)) {
+                    return BEST_FATTN_KERNEL_VEC;
+                }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
@@ -3465,10 +3478,21 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
             break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            const ggml_tensor * Q = dst->src[0];
+            float logit_softcap = 0.0f;
+            memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+            // D=256 turbo4/turbo2 dequantizes directly into SMEM inside flash_attn_ext_f16.
+            const bool turbo_in_smem = (Q->ne[0] == 256 && V->ne[0] == 256 && logit_softcap == 0.0f &&
+                ((K->type == GGML_TYPE_TURBO4_0 && (V->type == GGML_TYPE_TURBO2_0 || V->type == GGML_TYPE_TURBO4_0)) ||
+                 (K->type == GGML_TYPE_TURBO2_0 && V->type == GGML_TYPE_TURBO2_0)));
+            need_f16_K = !turbo_in_smem;
+            need_f16_V = !turbo_in_smem;
+            break;
+        }
         case BEST_FATTN_KERNEL_VEC:
             need_f16_K = K->type == GGML_TYPE_F32;
             need_f16_V = V->type == GGML_TYPE_F32;

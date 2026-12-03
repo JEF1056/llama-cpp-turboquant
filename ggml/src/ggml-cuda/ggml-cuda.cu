@@ -3951,6 +3951,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             continue;
         }
 
+        // Skip CUDA graph capture for prefill/multi-slot batches (Q->ne[1] > 5) to bound VRAM at 800K ctx
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0] != nullptr && node->src[0]->ne[1] > 5) {
+            use_cuda_graph = false;
+            break;
+        }
+
         auto * node_runtime = ggml_cuda_kv_stream_runtime_from_tensor(node);
         bool mirrorable_set_rows = false;
         if (node_runtime != nullptr) {
@@ -5905,14 +5911,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     uint64_t graph_key = 0;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+    if (graph_compatible) {
+        graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+        while (cuda_ctx->cuda_graphs.size() >= 2 && cuda_ctx->cuda_graphs.find(graph_key) == cuda_ctx->cuda_graphs.end()) {
+            auto lru = cuda_ctx->cuda_graphs.begin();
+            for (auto c = cuda_ctx->cuda_graphs.begin(); c != cuda_ctx->cuda_graphs.end(); ++c) {
+                if (c->second->last_used_time < lru->second->last_used_time) {
+                    lru = c;
+                }
+            }
+            cuda_ctx->cuda_graphs.erase(lru);
+        }
 
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
-        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
-        if (graph_compatible) {
+        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+
+        ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+        if (graph->is_enabled()) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
             if (!graph->warmup_complete) {

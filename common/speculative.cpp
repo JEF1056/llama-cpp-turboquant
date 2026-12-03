@@ -1886,10 +1886,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             verify_h_rows[seq_id] = n_rows;
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
-            for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
-            }
+            std::memcpy(verify_h[seq_id].data(),
+                    llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id]),
+                    (size_t) n_rows * row_bytes);
 
             std::memcpy(pending_h[seq_id].data(),
                     verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
@@ -2868,6 +2867,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     result.cache_type_k  = params_spec.cache_type_k;
     result.cache_type_v  = params_spec.cache_type_v;
+    // shortcut: cap shared-model MTP ctx_dft n_ubatch at 128 to bound kq_mask scratch at large ctx
+    if (!has_draft) {
+        result.n_ubatch = std::min<uint32_t>(result.n_ubatch, 128);
+    }
     // The first block-streaming implementation owns only the target cache.
     // MTP keeps its ordinary cache until both contexts can share one pool.
     result.kv_stream_arena_mib = 0;
@@ -2915,6 +2918,9 @@ common_speculative_init_result::common_speculative_init_result(
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
+    if (!has_draft) {
+        cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.n_ubatch);
+    }
     cparams.ctx_other = ctx_tgt;
 
     std::string model_path;

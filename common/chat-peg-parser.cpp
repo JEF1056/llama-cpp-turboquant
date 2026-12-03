@@ -292,9 +292,6 @@ void common_chat_peg_mapper::from_ast(const common_peg_ast_arena &    arena,
         if (!args_buffer.empty()) {
             pending_tool_call->arguments = args_buffer;
         }
-        if (closing_quote_pending && !pending_tool_call->arguments.empty()) {
-            pending_tool_call->arguments += "\"";
-        }
         result.tool_calls.push_back(pending_tool_call.value());
         pending_tool_call.reset();
     }
@@ -311,6 +308,68 @@ void common_chat_peg_mapper::from_ast(const common_peg_ast_arena &    arena,
         if (all_whitespace) {
             result.reasoning_content.clear();
         }
+    }
+}
+
+void common_chat_peg_mapper::close_incomplete_tool_calls() {
+    if (pending_tool_call.has_value() && !pending_tool_call->name.empty()) {
+        if (!args_buffer.empty()) {
+            pending_tool_call->arguments = args_buffer;
+            args_buffer.clear();
+        }
+        result.tool_calls.push_back(pending_tool_call.value());
+        pending_tool_call.reset();
+        current_tool = &result.tool_calls.back();
+    }
+    if (result.tool_calls.empty()) {
+        return;
+    }
+    auto & args = result.tool_calls.back().arguments;
+    if (args.empty()) {
+        return;
+    }
+    if (closing_quote_pending) {
+        args += "\"";
+        closing_quote_pending = false;
+    }
+    bool in_string = false;
+    bool escape = false;
+    std::vector<char> stack;
+    char last_non_ws = 0;
+    for (char c : args) {
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else {
+            if (c == '"') {
+                in_string = true;
+            } else if (c == '{' || c == '[') {
+                stack.push_back(c);
+            } else if ((c == '}' && !stack.empty() && stack.back() == '{') ||
+                       (c == ']' && !stack.empty() && stack.back() == '[')) {
+                stack.pop_back();
+            }
+            if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+                last_non_ws = c;
+            }
+        }
+    }
+    if (in_string) {
+        if (escape) {
+            args += "\\";
+        }
+        args += "\"";
+    } else if (last_non_ws == ':' && !stack.empty()) {
+        args += "null";
+    }
+    while (!stack.empty()) {
+        args += (stack.back() == '{' ? '}' : ']');
+        stack.pop_back();
     }
 }
 
@@ -425,14 +484,15 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         args_target() += value_to_add;
     }
 
-    if (is_arg_close && current_tool) {
+    // Only close string quotes and tool objects once the closing tag has fully matched (!node.is_partial)
+    if (is_arg_close && !node.is_partial && current_tool) {
         if (closing_quote_pending) {
             args_target() += "\"";
             closing_quote_pending = false;
         }
     }
 
-    if (is_tool_close && current_tool) {
+    if (is_tool_close && !node.is_partial && current_tool) {
         // Flush buffer to arguments if tool name was never seen
         if (current_tool->name.empty() && !args_buffer.empty()) {
             current_tool->arguments = args_buffer;

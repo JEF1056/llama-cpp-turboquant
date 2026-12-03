@@ -77,14 +77,32 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
     do {
         balloc.split_reset();
 
+        // When gdn_replay is active and sequences in the batch have mismatched pending replay_len,
+        // split by sequence so get_replay_len() is exact per ubatch.
+        bool split_by_seq = embd_all;
+        if (!split_by_seq && mem_recr->gdn_replay) {
+            const auto & batch = balloc.get_batch();
+            int32_t first_replay = -1;
+            for (int32_t i = 0; i < batch.n_tokens; ++i) {
+                const llama_seq_id s = (batch.seq_id && batch.seq_id[i]) ? batch.seq_id[i][0] : 0;
+                const int32_t r = (s >= 0 && (size_t) s < mem_recr->replay_len.size()) ? (int32_t) mem_recr->replay_len[s] : 0;
+                if (first_replay < 0) {
+                    first_replay = r;
+                } else if (r != first_replay) {
+                    split_by_seq = true;
+                    break;
+                }
+            }
+        }
+
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
-                // if all tokens are output, split by sequence
+            if (split_by_seq) {
+                // if all tokens are output or replay_len differs across sequences, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)

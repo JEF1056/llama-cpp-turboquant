@@ -3690,6 +3690,111 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reconstruction()
             .run();
 
+        // Truncated tool call on final parse (is_partial=false) closes open quote/braces and stays prefix-monotonic vs partial
+        {
+            common_chat_templates_inputs inputs;
+            inputs.use_jinja             = true;
+            inputs.add_generation_prompt = true;
+            inputs.tools                 = { edit_tool };
+            auto tmpls = read_templates("models/templates/Qwen3-Coder.jinja");
+            auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            common_chat_parser_params pp(params);
+            pp.parser.load(params.parser);
+            pp.parse_tool_calls = true;
+
+            const std::string truncated =
+                "<tool_call>\n"
+                "<function=edit>\n"
+                "<parameter=filename>\nfoo.c\n</parameter>\n"
+                "<parameter=oldString>\npartial_str";
+            auto partial_msg = common_chat_parse(truncated, /*is_partial=*/true, pp);
+            auto final_msg   = common_chat_parse(truncated, /*is_partial=*/false, pp);
+            GGML_ASSERT(final_msg.tool_calls.size() == 1);
+            GGML_ASSERT(final_msg.tool_calls[0].name == "edit");
+            GGML_ASSERT(final_msg.tool_calls[0].arguments == R"({"filename":"foo.c","oldString":"partial_str"})");
+            GGML_ASSERT(json::parse(final_msg.tool_calls[0].arguments).is_object());
+            auto diffs = common_chat_msg_diff::compute_diffs(partial_msg, final_msg);
+            GGML_ASSERT(!diffs.empty());
+
+            // Truncated right after string parameter tag closes opening quote + brace
+            const std::string truncated_empty_str =
+                "<tool_call>\n"
+                "<function=edit>\n"
+                "<parameter=filename>\nfoo.c\n</parameter>\n"
+                "<parameter=oldString>\n";
+            auto empty_str_msg = common_chat_parse(truncated_empty_str, /*is_partial=*/false, pp);
+            GGML_ASSERT(empty_str_msg.tool_calls.size() == 1);
+            assert_equals(std::string(R"({"filename":"foo.c","oldString":""})"), empty_str_msg.tool_calls[0].arguments);
+            GGML_ASSERT(json::parse(empty_str_msg.tool_calls[0].arguments).is_object());
+
+            // Complete tool call with empty string parameter ("<parameter=newString>\n</parameter>\n") and no-newline close
+            const std::string empty_and_inline =
+                "<tool_call>\n"
+                "<function=edit>\n"
+                "<parameter=newString>\n</parameter>\n"
+                "<parameter=filename>\nfoo.c</parameter>\n"
+                "<parameter=oldString>\nold\n</parameter>\n"
+                "</function>\n"
+                "</tool_call>";
+            auto empty_inline_msg = common_chat_parse(empty_and_inline, /*is_partial=*/false, pp);
+            GGML_ASSERT(empty_inline_msg.tool_calls.size() == 1);
+            assert_equals(std::string(R"({"newString":"","filename":"foo.c","oldString":"old"})"), empty_inline_msg.tool_calls[0].arguments);
+
+            // Truncated mid-JSON parameter (unclosed key+colon+array+object) closes trailing ':' with null and containers
+            common_chat_templates_inputs todo_inputs;
+            todo_inputs.use_jinja             = true;
+            todo_inputs.add_generation_prompt = true;
+            todo_inputs.tools                 = { todo_list };
+            auto todo_params = common_chat_templates_apply(tmpls.get(), todo_inputs);
+            common_chat_parser_params todo_pp(todo_params);
+            todo_pp.parser.load(todo_params.parser);
+            todo_pp.parse_tool_calls = true;
+            auto todo_msg = common_chat_parse(
+                "<tool_call>\n<function=todo_list>\n<parameter=todos>\n[{\"item\":",
+                /*is_partial=*/false, todo_pp);
+            GGML_ASSERT(todo_msg.tool_calls.size() == 1);
+            assert_equals(std::string(R"({"todos":[{"item":null}]})"), todo_msg.tool_calls[0].arguments);
+            GGML_ASSERT(json::parse(todo_msg.tool_calls[0].arguments).is_object());
+
+            // Multi-line string streaming across "\n" boundaries stays prefix-monotonic without premature closing quote
+            const std::vector<std::string> stream_chunks = {
+                "<tool_call>\n<function=edit>\n<parameter=filename>\nfoo.c\n</parameter>\n<parameter=oldString>\nline1\n",
+                "line2\n",
+                "line3</parameter>\n<parameter=newString>\nrepl1\n",
+                "repl2\n</parameter>\n</function>\n</tool_call>"
+            };
+            std::string acc;
+            common_chat_msg prev_msg;
+            std::string streamed_args;
+            for (size_t idx = 0; idx < stream_chunks.size(); ++idx) {
+                acc += stream_chunks[idx];
+                const bool is_part = (idx + 1 < stream_chunks.size());
+                auto cur_msg = common_chat_parse(acc, is_part, pp);
+                for (const auto & d : common_chat_msg_diff::compute_diffs(prev_msg, cur_msg)) {
+                    streamed_args += d.tool_call_delta.arguments;
+                }
+                prev_msg = cur_msg;
+            }
+            assert_equals(std::string(R"({"filename":"foo.c","oldString":"line1\nline2\nline3","newString":"repl1\nrepl2"})"), streamed_args);
+        }
+
+        // Optional arguments emitted before and between required arguments
+        tst.test(
+               "<tool_call>\n"
+               "<function=tool_2req_4opt>\n"
+               "<parameter=opt2>\n200\n</parameter>\n"
+               "<parameter=req2>\n42\n</parameter>\n"
+               "<parameter=opt1>\n10\n</parameter>\n"
+               "<parameter=req1>\nhello\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .tools({ tool_2req_4opt })
+            .expect_tool_calls({
+                { "tool_2req_4opt", R"({"opt2": 200, "req2": 42, "opt1": 10, "req1": "hello"})", {} },
+            })
+            .expect_reconstruction()
+            .run();
+
         tst.test(
                "<tool_call>\n"
                "<function=tool_2req_4opt>\n"
@@ -7020,6 +7125,25 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
 }
 
+static void test_func_args_not_string_fallback() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja");
+    common_chat_msg user_msg;
+    user_msg.role    = "user";
+    user_msg.content = "hi";
+    common_chat_msg msg;
+    msg.role = "assistant";
+    msg.tool_calls = {
+        { "special_function", "{\"unterminated", "call_1" },
+    };
+    common_chat_templates_inputs inputs;
+    inputs.use_jinja = true;
+    inputs.messages  = { user_msg, msg };
+    inputs.tools     = { special_function_tool };
+    auto rendered = common_chat_templates_apply(tmpls.get(), inputs);
+    GGML_ASSERT(rendered.prompt.find("_raw") != std::string::npos);
+}
+
 static void test_msg_diffs_compute() {
     LOG_DBG("%s\n", __func__);
     {
@@ -7171,6 +7295,7 @@ int main(int argc, char ** argv) {
 #endif
     {
         test_msg_diffs_compute();
+        test_func_args_not_string_fallback();
         test_msgs_oaicompat_json_conversion();
         test_msg_token_delimiters_split();
         test_tools_oaicompat_json_conversion();

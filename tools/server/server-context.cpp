@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <utility>
 #include <fstream>
+#include <mutex>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1104,6 +1105,7 @@ struct server_metrics {
 
 struct server_context_impl {
     friend struct server_context;
+    friend struct server_routes;
 
 public:
     // only use these pointers outside of this class:
@@ -1176,6 +1178,95 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
+
+    struct server_metrics_snapshot {
+        int n_idle_slots       = 0;
+        int n_processing_slots = 0;
+        int n_tasks_deferred   = 0;
+        int64_t t_start        = 0;
+
+        uint64_t n_prompt_tokens_processed_total = 0;
+        uint64_t t_prompt_processing_total       = 0;
+        uint64_t n_tokens_predicted_total        = 0;
+        uint64_t t_tokens_generation_total       = 0;
+
+        uint64_t n_tokens_max = 0;
+
+        uint64_t n_prompt_tokens_processed = 0;
+        uint64_t t_prompt_processing       = 0;
+
+        uint64_t n_tokens_predicted  = 0;
+        uint64_t t_tokens_generation = 0;
+
+        uint64_t n_decode_total     = 0;
+        uint64_t n_busy_slots_total = 0;
+
+        uint64_t n_draft_tokens_total      = 0;
+        uint64_t n_draft_accepted_total    = 0;
+        uint64_t n_draft_verif_steps_total = 0;
+        std::vector<uint64_t> n_accepted_per_pos_total;
+
+        json slots_data = json::array();
+    };
+
+    mutable std::mutex mutex_metrics;
+    server_metrics_snapshot metrics_snapshot;
+
+    void update_metrics_snapshot() {
+        json slots_data = json::array();
+        int n_idle_slots       = 0;
+        int n_processing_slots = 0;
+
+        for (const server_slot & slot : slots) {
+            json slot_data = slot.to_json(slots_debug == 0);
+
+            if (slot.is_processing()) {
+                n_processing_slots++;
+            } else {
+                n_idle_slots++;
+            }
+
+            slots_data.push_back(std::move(slot_data));
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_metrics);
+        metrics_snapshot.slots_data          = std::move(slots_data);
+        metrics_snapshot.n_idle_slots        = n_idle_slots;
+        metrics_snapshot.n_processing_slots  = n_processing_slots;
+        metrics_snapshot.n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+        metrics_snapshot.t_start             = metrics.t_start;
+
+        metrics_snapshot.n_prompt_tokens_processed_total = metrics.n_prompt_tokens_processed_total;
+        metrics_snapshot.t_prompt_processing_total       = metrics.t_prompt_processing_total;
+        metrics_snapshot.n_tokens_predicted_total        = metrics.n_tokens_predicted_total;
+        metrics_snapshot.t_tokens_generation_total       = metrics.t_tokens_generation_total;
+
+        metrics_snapshot.n_tokens_max = metrics.n_tokens_max;
+
+        metrics_snapshot.n_prompt_tokens_processed = metrics.n_prompt_tokens_processed;
+        metrics_snapshot.t_prompt_processing       = metrics.t_prompt_processing;
+        metrics_snapshot.n_tokens_predicted        = metrics.n_tokens_predicted;
+        metrics_snapshot.t_tokens_generation       = metrics.t_tokens_generation;
+
+        metrics_snapshot.n_decode_total          = metrics.n_decode_total;
+        metrics_snapshot.n_busy_slots_total      = metrics.n_busy_slots_total;
+
+        metrics_snapshot.n_draft_tokens_total      = metrics.n_draft_tokens_total;
+        metrics_snapshot.n_draft_accepted_total    = metrics.n_draft_accepted_total;
+        metrics_snapshot.n_draft_verif_steps_total = metrics.n_draft_verif_steps_total;
+        metrics_snapshot.n_accepted_per_pos_total  = metrics.n_accepted_per_pos_total;
+    }
+
+    server_metrics_snapshot get_metrics_snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_metrics);
+        return metrics_snapshot;
+    }
+
+    json get_slots_data(int & out_n_idle_slots) const {
+        std::lock_guard<std::mutex> lock(mutex_metrics);
+        out_n_idle_slots = metrics_snapshot.n_idle_slots;
+        return metrics_snapshot.slots_data;
+    }
 
     json json_ui_settings = json::object();
 
@@ -1373,6 +1464,9 @@ private:
                     cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
                 }
                 cparams_dft.n_rs_seq = 0;
+                if (!has_draft) {
+                    cparams_dft.n_ubatch = std::min<uint32_t>(cparams_dft.n_ubatch, params_dft.n_ubatch);
+                }
 
                 std::vector<ggml_backend_dev_t> devs;
                 uint32_t hp_ngl = 0;
@@ -1590,6 +1684,11 @@ private:
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
         int n_ctx_slot = llama_n_ctx_seq(ctx_tgt);
+        if (params_base.kv_unified && params_base.n_parallel > 1) {
+            // Under unified KV, llama_n_ctx_seq returns total n_ctx pool (n_ctx_seq = n_ctx).
+            // Cap each slot at fair share n_ctx / n_parallel to isolate slots and prevent starvation.
+            n_ctx_slot = llama_n_ctx(ctx_tgt) / params_base.n_parallel;
+        }
         if (n_ctx_slot > n_ctx_train) {
             SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - using rope scaling to extend\n", n_ctx_slot, n_ctx_train);
             // Do not cap: caller has configured rope scaling (--rope-scale / --rope-scaling yarn) to handle extended context.
@@ -1782,6 +1881,7 @@ private:
         });
 
         metrics.init();
+        update_metrics_snapshot();
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
@@ -1909,6 +2009,10 @@ private:
             ret = get_slot_by_id(task.id_slot);
             if (ret) {
                 SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
+                // busy: the caller defers; a cache save/load here stalls every slot and can overwrite live KV
+                if (ret->is_processing()) {
+                    return ret;
+                }
             }
         }
 
@@ -2459,6 +2563,29 @@ private:
         queue_results.send(std::move(res));
     }
 
+    void send_stream_begin_if_needed(const server_task & task) {
+        if (!task.stream_header_sent && task.params.stream && !task.params.return_progress &&
+            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
+            const int32_t max_ctx = slots.empty() ? 0 : slots[0].n_ctx;
+            if (max_ctx == 0 || task.n_tokens() < max_ctx) {
+                task.stream_header_sent = true;
+                auto res = std::make_unique<server_task_result_cmpl_partial>();
+                res->id                    = task.id;
+                res->index                 = task.index;
+                res->is_begin              = true;
+                res->n_decoded             = 0;
+                res->n_prompt_tokens       = task.n_tokens();
+                res->n_prompt_tokens_cache = 0;
+                res->post_sampling_probs   = task.params.post_sampling_probs;
+                res->verbose               = task.params.verbose;
+                res->res_type              = task.params.res_type;
+                res->oaicompat_model       = task.params.oaicompat_model;
+                res->oaicompat_cmpl_id     = task.params.oaicompat_cmpl_id;
+                queue_results.send(std::move(res));
+            }
+        }
+    }
+
     void send_final_response(server_slot & slot) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
@@ -2844,6 +2971,7 @@ private:
                     }
 
                     const int id_task = task.id;
+                    send_stream_begin_if_needed(task);
 
                     server_slot * slot = get_available_slot(task);
 
@@ -2954,51 +3082,38 @@ private:
                 } break;
             case SERVER_TASK_TYPE_METRICS:
                 {
-                    json slots_data = json::array();
-
-                    int n_idle_slots       = 0;
-                    int n_processing_slots = 0;
-
-                    for (server_slot & slot : slots) {
-                        json slot_data = slot.to_json(slots_debug == 0);
-
-                        if (slot.is_processing()) {
-                            n_processing_slots++;
-                        } else {
-                            n_idle_slots++;
-                        }
-
-                        slots_data.push_back(slot_data);
-                    }
-                    SRV_DBG("n_idle_slots = %d, n_processing_slots = %d\n", n_idle_slots, n_processing_slots);
+                    update_metrics_snapshot();
 
                     auto res = std::make_unique<server_task_result_metrics>();
-                    res->id                  = task.id;
-                    res->slots_data          = std::move(slots_data);
-                    res->n_idle_slots        = n_idle_slots;
-                    res->n_processing_slots  = n_processing_slots;
-                    res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
-                    res->t_start             = metrics.t_start;
+                    res->id = task.id;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_metrics);
+                        res->slots_data          = metrics_snapshot.slots_data;
+                        res->n_idle_slots        = metrics_snapshot.n_idle_slots;
+                        res->n_processing_slots  = metrics_snapshot.n_processing_slots;
+                        res->n_tasks_deferred    = metrics_snapshot.n_tasks_deferred;
+                        res->t_start             = metrics_snapshot.t_start;
 
-                    res->n_prompt_tokens_processed_total = metrics.n_prompt_tokens_processed_total;
-                    res->t_prompt_processing_total       = metrics.t_prompt_processing_total;
-                    res->n_tokens_predicted_total        = metrics.n_tokens_predicted_total;
-                    res->t_tokens_generation_total       = metrics.t_tokens_generation_total;
+                        res->n_prompt_tokens_processed_total = metrics_snapshot.n_prompt_tokens_processed_total;
+                        res->t_prompt_processing_total       = metrics_snapshot.t_prompt_processing_total;
+                        res->n_tokens_predicted_total        = metrics_snapshot.n_tokens_predicted_total;
+                        res->t_tokens_generation_total       = metrics_snapshot.t_tokens_generation_total;
 
-                    res->n_tokens_max = metrics.n_tokens_max;
+                        res->n_tokens_max = metrics_snapshot.n_tokens_max;
 
-                    res->n_prompt_tokens_processed = metrics.n_prompt_tokens_processed;
-                    res->t_prompt_processing       = metrics.t_prompt_processing;
-                    res->n_tokens_predicted        = metrics.n_tokens_predicted;
-                    res->t_tokens_generation       = metrics.t_tokens_generation;
+                        res->n_prompt_tokens_processed = metrics_snapshot.n_prompt_tokens_processed;
+                        res->t_prompt_processing       = metrics_snapshot.t_prompt_processing;
+                        res->n_tokens_predicted        = metrics_snapshot.n_tokens_predicted;
+                        res->t_tokens_generation       = metrics_snapshot.t_tokens_generation;
 
-                    res->n_decode_total          = metrics.n_decode_total;
-                    res->n_busy_slots_total      = metrics.n_busy_slots_total;
+                        res->n_decode_total          = metrics_snapshot.n_decode_total;
+                        res->n_busy_slots_total      = metrics_snapshot.n_busy_slots_total;
 
-                    res->n_draft_tokens_total      = metrics.n_draft_tokens_total;
-                    res->n_draft_accepted_total    = metrics.n_draft_accepted_total;
-                    res->n_draft_verif_steps_total = metrics.n_draft_verif_steps_total;
-                    res->n_accepted_per_pos_total  = metrics.n_accepted_per_pos_total;
+                        res->n_draft_tokens_total      = metrics_snapshot.n_draft_tokens_total;
+                        res->n_draft_accepted_total    = metrics_snapshot.n_draft_accepted_total;
+                        res->n_draft_verif_steps_total = metrics_snapshot.n_draft_verif_steps_total;
+                        res->n_accepted_per_pos_total  = metrics_snapshot.n_accepted_per_pos_total;
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -3281,6 +3396,7 @@ private:
 
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
+                update_metrics_snapshot();
                 return; // skip further processing
 
             } else {
@@ -3356,12 +3472,23 @@ private:
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off, batch_view);
+                update_metrics_snapshot();
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
         }
+
+        // First post-restore batch chunk is now decoded; lift generation isolation for remaining chunks.
+        if (batch.size() > 0 && off_next == batch.size()) {
+            for (auto & slot : slots) {
+                if (slot.prompt_checkpoint_restored && slot.n_prompt_tokens_processed > 0) {
+                    slot.prompt_checkpoint_restored = false;
+                }
+            }
+        }
+        update_metrics_snapshot();
     }
 
     void pre_decode() {
@@ -3438,9 +3565,19 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        const bool has_generating_slots = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_GENERATING;
+        });
+        const bool has_prompt_slots = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED;
+        });
         const bool has_checkpoint_restored_prompt = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
             return slot.prompt_checkpoint_restored && slot.state == SLOT_STATE_PROCESSING_PROMPT;
         });
+
+        static uint32_t mixed_sched_step = 0;
+        const bool defer_generating_for_prefill = has_checkpoint_restored_prompt ||
+            (has_generating_slots && has_prompt_slots && ((++mixed_sched_step % 3) == 0));
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -3448,7 +3585,7 @@ private:
                 return;
             }
 
-            if (has_checkpoint_restored_prompt) {
+            if (defer_generating_for_prefill) {
                 return;
             }
 
@@ -3505,6 +3642,15 @@ private:
                 }
             }
         });
+
+        // shortcut: with --gdn-replay, no drafting when >=2 slots write, per-slot rollback lengths force one model pass
+        // per slot (llama_memory_hybrid::init_batch); upgrade to per-slot replay masks if drafting must batch
+        if (params_base.gdn_replay && generating.size() >= 2) {
+            for (auto * slot : drafting) {
+                common_speculative_get_draft_params(spec.get(), slot->id).drafting = false;
+            }
+            drafting.clear();
+        }
 
         // generate the actual drafts (if any)
         {
@@ -3574,10 +3720,36 @@ private:
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
+            int32_t max_active_ctx = 0;
+            for (const auto & s : slots) {
+                if (s.is_processing()) {
+                    max_active_ctx = std::max<int32_t>(max_active_ctx, (int32_t)s.prompt.n_tokens());
+                }
+            }
 
-            iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
-                    return; // batch is full, skip remaining slots
+            int32_t n_batch_eff = n_batch;
+            if (has_generating_slots && has_prompt_slots) {
+                const int32_t target_batch = std::max<int32_t>(n_ubatch, (max_active_ctx > 65536) ? 256 : 384);
+                n_batch_eff = std::min<int32_t>(n_batch, target_batch);
+            } else if (!has_generating_slots) {
+                // When prefilling without concurrent generation, cap chunk size at deep context
+                // so prefill decode doesn't take >1-2s and block start_loop queue_tasks / metrics / admission.
+                const int32_t target_batch = std::max<int32_t>(n_ubatch, (max_active_ctx > 65536) ? 512 : n_batch);
+                n_batch_eff = std::min<int32_t>(n_batch, target_batch);
+            }
+
+            int32_t n_prompt_slots = 0;
+            for (const auto & s : slots) {
+                if (s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_STARTED) {
+                    n_prompt_slots++;
+                }
+            }
+
+            static size_t rr_prompt_slot = 0;
+
+            auto visit_prompt_slot = [&](server_slot & slot, size_t slot_order_idx) {
+                if (!generating.empty() || !add_ok || (int32_t)batch.size() >= n_batch_eff) {
+                    return; // pure-decode step or batch already has a prompt slot
                 }
 
                 if (!slot.is_processing()) {
@@ -3586,6 +3758,10 @@ private:
 
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
+                    return;
+                }
+
+                if (has_checkpoint_restored_prompt && !slot.prompt_checkpoint_restored) {
                     return;
                 }
 
@@ -3601,6 +3777,10 @@ private:
 
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
+                    if (n_tokens_prev > 0) {
+                        add_ok = false;
+                        return;
+                    }
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
@@ -3876,18 +4056,36 @@ private:
                         slot.n_prompt_tokens_processed = 0;
 
                         slot.prompt.tokens.keep_first(n_past);
+                        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
                                 // send initial 0% progress update if needed
                                 send_partial_response(slot, {}, true);
-                            } else {
+                            } else if (!slot.task->stream_header_sent) {
                                 // otherwise, for streaming without progress, signal HTTP to send the headers (i.e. 200 status)
+                                slot.task->stream_header_sent = true;
                                 send_partial_response(slot, {}, false, true);
                             }
                         }
                     } // end of SLOT_STATE_STARTED
+
+                    if (!generating.empty()) {
+                        return;
+                    }
+
+                    if (!add_ok || (int32_t)batch.size() >= n_batch_eff) {
+                        return;
+                    }
+
+                    if (slot_batched && !slot_batched->can_batch_with(slot)) {
+                        return;
+                    }
+
+                    if (has_checkpoint_restored_prompt && !slot.prompt_checkpoint_restored) {
+                        return;
+                    }
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
@@ -3982,8 +4180,13 @@ private:
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
+                    const int32_t slot_batch_limit = (!slot.can_split() || slot.prompt_checkpoint_restored)
+                        ? n_batch
+                        : n_batch_eff;
+                    const int checkpoint_offsets[] = {2560, 1920, 1408, 4 + n_ubatch, 4};
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && (int32_t)batch.size() < slot_batch_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4020,17 +4223,15 @@ private:
                         }
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
+                        // create checkpoints before the end of the prompt, including before ~1.3K-2K trailing ephemeral suffixes:
+                        //  - 2560, 1920, 1408 (for clients that append an ephemeral trailing block per turn)
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
-
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + offset) {
                                     should_break = true;
                                     break;
                                 }
@@ -4046,10 +4247,23 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (n_tokens_cur > 0) {
+                        add_ok = false;
+                        if (!slots.empty()) {
+                            rr_prompt_slot = (slot_order_idx + 1) % slots.size();
+                        }
+                    }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    bool is_checkpoint_offset = false;
+                    for (int offset : checkpoint_offsets) {
+                        if (slot.task->n_tokens() == (int32_t) n_tokens_start + offset) {
+                            is_checkpoint_offset = true;
+                            break;
+                        }
+                    }
+                    const bool near_prompt_end = is_checkpoint_offset || (slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch);
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
@@ -4088,6 +4302,12 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
+                    // do not checkpoint before the first new prompt batch of a task has been decoded by llama_decode():
+                    // - if a checkpoint was just restored in SLOT_STATE_STARTED, re-saving before decode is redundant;
+                    // - if seq_rm (from post_decode or SLOT_STATE_STARTED) queued a deferred --gdn-replay rollback,
+                    //   r_l / s_l on GPU are only rolled back during the first llama_decode() call.
+                    do_checkpoint = do_checkpoint && (n_tokens_start > (size_t) slot.n_prompt_tokens_cache);
+
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
@@ -4102,10 +4322,15 @@ private:
                     }
                 }
 
-                if (!slot_batched) {
+                if (!slot_batched && batch.size() > 0) {
                     slot_batched = &slot;
                 }
-            });
+            };
+
+            for (size_t s_idx = 0; s_idx < slots.size(); ++s_idx) {
+                const size_t idx = (rr_prompt_slot + s_idx) % slots.size();
+                visit_prompt_slot(slots[idx], idx);
+            }
         }
     }
 
@@ -4667,6 +4892,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
             }
 
+            // prompt length validation against slot context
+            const int32_t slot_n_ctx = meta->slot_n_ctx;
+            if (slot_n_ctx > 0 && (int32_t)task.n_tokens() >= slot_n_ctx) {
+                res->error(format_error_response("the prompt is too long for the slot context", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            if (task.params.stream && !task.params.return_progress) {
+                task.stream_header_sent = true;
+            }
+
             tasks.push_back(std::move(task));
         }
 
@@ -4677,6 +4913,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     }
 
     bool stream = json_value(data, "stream", false);
+    bool return_progress = json_value(data, "return_progress", false);
 
     if (!stream) {
         // non-stream, wait for the results
@@ -4709,39 +4946,48 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
         }
     } else {
-        // in streaming mode, the first error must be treated as non-stream response
-        // this is to match the OAI API behavior
-        // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
-        auto first_result = rd.next(req.should_stop);
-        if (first_result == nullptr) {
-            GGML_ASSERT(req.should_stop());
-            return res; // connection is closed
-        }
-
-        if (first_result->is_error()) {
-            res->error(first_result->to_json());
-            return res;
-        }
-
-        GGML_ASSERT(
-            dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
-            dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
-        );
-
-        // next responses are streamed
-        // to be sent immediately
-        json first_result_json = first_result->to_json();
-        if (first_result_json == nullptr) {
-            res->data = ""; // simply send HTTP headers and status code
-        } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
-            res->data = format_anthropic_sse(first_result_json);
-        } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-            res->data = format_oai_resp_sse(first_result_json);
+        if (!return_progress) {
+            // In streaming mode without progress, flush HTTP 200 headers and initial SSE comment immediately
+            // without waiting for start_loop to finish the current llama_decode batch.
+            res->data = ":\n\n";
+            res->status = 200;
+            res->content_type = "text/event-stream";
         } else {
-            res->data = format_oai_sse(first_result_json);
+            // in streaming mode with progress, the first error must be treated as non-stream response
+            // this is to match the OAI API behavior
+            // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
+            auto first_result = rd.next(req.should_stop);
+            if (first_result == nullptr) {
+                GGML_ASSERT(req.should_stop());
+                return res; // connection is closed
+            }
+
+            if (first_result->is_error()) {
+                res->error(first_result->to_json());
+                return res;
+            }
+
+            GGML_ASSERT(
+                dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
+                dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
+            );
+
+            // next responses are streamed
+            // to be sent immediately
+            json first_result_json = first_result->to_json();
+            if (first_result_json == nullptr) {
+                res->data = ""; // simply send HTTP headers and status code
+            } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+                res->data = format_anthropic_sse(first_result_json);
+            } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                res->data = format_oai_resp_sse(first_result_json);
+            } else {
+                res->data = format_oai_sse(first_result_json);
+            }
+            res->status = 200;
+            res->content_type = "text/event-stream";
         }
-        res->status = 200;
-        res->content_type = "text/event-stream";
+
         res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
@@ -4773,61 +5019,67 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 server_response_reader & rd = res_this->rd;
 
-                // check if there is more data
-                if (!rd.has_next()) {
-                    switch (res_type) {
-                        case TASK_RESPONSE_TYPE_NONE:
-                        case TASK_RESPONSE_TYPE_OAI_RESP:
-                        case TASK_RESPONSE_TYPE_ANTHROPIC:
-                            output = "";
-                            break;
+                while (true) {
+                    // check if there is more data
+                    if (!rd.has_next()) {
+                        switch (res_type) {
+                            case TASK_RESPONSE_TYPE_NONE:
+                            case TASK_RESPONSE_TYPE_OAI_RESP:
+                            case TASK_RESPONSE_TYPE_ANTHROPIC:
+                                output = "";
+                                break;
 
-                        default:
-                            output = "data: [DONE]\n\n";
-                            break;
+                            default:
+                                output = "data: [DONE]\n\n";
+                                break;
+                        }
+                        SRV_DBG("%s", "all results received, terminating stream\n");
+                        return false; // no more data, terminate
                     }
-                    SRV_DBG("%s", "all results received, terminating stream\n");
-                    return false; // no more data, terminate
-                }
 
-                // receive subsequent results
-                bool timeout = false;
-                int64_t start_time = ggml_time_ms();
-                auto result = rd.next([&timeout, &start_time, sse_ping_interval, &effective_should_stop]() {
-                    if (effective_should_stop()) {
-                        return true; // should_stop condition met
-                    } else if (sse_ping_interval > 0 && ggml_time_ms() - start_time > (int64_t)sse_ping_interval * 1000) {
-                        timeout = true;
-                        return true; // timeout
+                    // receive subsequent results
+                    bool timeout = false;
+                    int64_t start_time = ggml_time_ms();
+                    auto result = rd.next([&timeout, &start_time, sse_ping_interval, &effective_should_stop]() {
+                        if (effective_should_stop()) {
+                            return true; // should_stop condition met
+                        } else if (sse_ping_interval > 0 && ggml_time_ms() - start_time > (int64_t)sse_ping_interval * 1000) {
+                            timeout = true;
+                            return true; // timeout
+                        }
+                        return false;
+                    });
+
+                    if (timeout) {
+                        // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
+                        SRV_DBG("%s", "sending SSE ping\n");
+                        output = ":\n\n";
+                        return true;
                     }
-                    return false;
-                });
 
-                if (timeout) {
-                    // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
-                    SRV_DBG("%s", "sending SSE ping\n");
-                    output = ":\n\n";
-                    return true;
-                }
+                    if (result == nullptr) {
+                        SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
+                        GGML_ASSERT(effective_should_stop());
+                        return false; // should_stop condition met
+                    }
 
-                if (result == nullptr) {
-                    SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
-                    GGML_ASSERT(effective_should_stop());
-                    return false; // should_stop condition met
-                }
+                    // send the results
+                    if (result->is_error()) {
+                        json res_json = result->to_json();
+                        output = format_error(res_type, res_json);
+                        SRV_DBG("%s", "error received during streaming, terminating stream\n");
+                        return false; // terminate on error
+                    }
 
-                // send the results
-                if (result->is_error()) {
-                    json res_json = result->to_json();
-                    output = format_error(res_type, res_json);
-                    SRV_DBG("%s", "error received during streaming, terminating stream\n");
-                    return false; // terminate on error
-                } else {
                     GGML_ASSERT(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
                     json res_json = result->to_json();
+                    if (res_json == nullptr) {
+                        // is_begin marker: headers already sent, loop to wait for real token
+                        continue;
+                    }
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);
                     } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
@@ -4835,10 +5087,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     } else {
                         output = format_oai_sse(res_json);
                     }
+                    return true;
                 }
-
-                // has next data, continue
-                return true;
 
             } catch (const std::exception & e) {
                 json error_json = format_error_response(e.what(), ERROR_TYPE_SERVER);
@@ -4883,95 +5133,74 @@ void server_routes::init_routes() {
     };
 
     this->get_metrics = [this](const server_http_req & req) {
-        auto res = create_response();
+        GGML_UNUSED(req);
+        auto res = create_response(true);
         if (!params.endpoint_metrics) {
             res->error(format_error_response("This server does not support metrics endpoint. Start it with `--metrics`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
 
-        // request slots data using task queue
-        {
-            server_task task(SERVER_TASK_TYPE_METRICS);
-            task.id = res->rd.get_new_id();
-            res->rd.post_task(std::move(task), true); // high-priority task
-        }
-
-        // get the result
-        auto result = res->rd.next(req.should_stop);
-        if (!result) {
-            // connection was closed
-            GGML_ASSERT(req.should_stop());
-            return res;
-        }
-
-        if (result->is_error()) {
-            res->error(result->to_json());
-            return res;
-        }
-
-        // TODO: get rid of this dynamic_cast
-        auto res_task = dynamic_cast<server_task_result_metrics*>(result.get());
-        GGML_ASSERT(res_task != nullptr);
+        auto snap = ctx_server.get_metrics_snapshot();
 
         // metrics definition: https://prometheus.io/docs/practices/naming/#metric-names
         json all_metrics_def = json {
             {"counter", {{
                     {"name",  "prompt_tokens_total"},
                     {"help",  "Number of prompt tokens processed."},
-                    {"value",  (uint64_t) res_task->n_prompt_tokens_processed_total}
+                    {"value",  (uint64_t) snap.n_prompt_tokens_processed_total}
             }, {
                     {"name",  "prompt_seconds_total"},
                     {"help",  "Prompt process time"},
-                    {"value",  (uint64_t) res_task->t_prompt_processing_total / 1.e3}
+                    {"value",  (uint64_t) snap.t_prompt_processing_total / 1.e3}
             }, {
                     {"name",  "tokens_predicted_total"},
                     {"help",  "Number of generation tokens processed."},
-                    {"value",  (uint64_t) res_task->n_tokens_predicted_total}
+                    {"value",  (uint64_t) snap.n_tokens_predicted_total}
             }, {
                     {"name",  "tokens_predicted_seconds_total"},
                     {"help",  "Predict process time"},
-                    {"value",  (uint64_t) res_task->t_tokens_generation_total / 1.e3}
+                    {"value",  (uint64_t) snap.t_tokens_generation_total / 1.e3}
             }, {
                     {"name",  "n_decode_total"},
                     {"help",  "Total number of llama_decode() calls"},
-                    {"value",  res_task->n_decode_total}
+                    {"value",  snap.n_decode_total}
             }, {
                     {"name",  "n_tokens_max"},
                     {"help",  "Largest observed n_tokens."},
-                    {"value",  res_task->n_tokens_max}
+                    {"value",  snap.n_tokens_max}
             }, {
                     {"name",  "spec_decode_num_draft_tokens_total"},
                     {"help",  "Total draft tokens generated"},
-                    {"value",  res_task->n_draft_tokens_total}
+                    {"value",  snap.n_draft_tokens_total}
             }, {
                     {"name",  "spec_decode_num_accepted_tokens_total"},
                     {"help",  "Total draft tokens accepted by the target model"},
-                    {"value",  res_task->n_draft_accepted_total}
+                    {"value",  snap.n_draft_accepted_total}
             }, {
                     {"name",  "spec_decode_num_drafts_total"},
                     {"help",  "Total speculative decoding verification steps"},
-                    {"value",  res_task->n_draft_verif_steps_total}
+                    {"value",  snap.n_draft_verif_steps_total}
             }}},
             {"gauge", {{
                     {"name",  "prompt_tokens_seconds"},
                     {"help",  "Average prompt throughput in tokens/s."},
-                    {"value",  res_task->n_prompt_tokens_processed ? 1.e3 / res_task->t_prompt_processing * res_task->n_prompt_tokens_processed : 0.}
+                    {"value",  snap.n_prompt_tokens_processed ? 1.e3 / snap.t_prompt_processing * snap.n_prompt_tokens_processed : 0.}
             },{
                     {"name",  "predicted_tokens_seconds"},
                     {"help",  "Average generation throughput in tokens/s."},
-                    {"value",  res_task->n_tokens_predicted ? 1.e3 / res_task->t_tokens_generation * res_task->n_tokens_predicted : 0.}
+                    {"value",  snap.n_tokens_predicted ? 1.e3 / snap.t_tokens_generation * snap.n_tokens_predicted : 0.}
             },{
                     {"name",  "requests_processing"},
                     {"help",  "Number of requests processing."},
-                    {"value",  (uint64_t) res_task->n_processing_slots}
+                    {"value",  (uint64_t) snap.n_processing_slots}
             },{
                     {"name",  "requests_deferred"},
                     {"help",  "Number of requests deferred."},
-                    {"value",  (uint64_t) res_task->n_tasks_deferred}
+                    {"value",  (uint64_t) snap.n_tasks_deferred}
             },{
                     {"name",  "n_busy_slots_per_decode"},
                     {"help",  "Average number of busy slots per llama_decode() call"},
-                    {"value",  (float) res_task->n_busy_slots_total / std::max((float) res_task->n_decode_total, 1.f)}
+                    {"value",  (float) snap.n_busy_slots_total / std::max((float) snap.n_decode_total, 1.f)}
             }}}
         };
 
@@ -4993,17 +5222,17 @@ void server_routes::init_routes() {
         }
 
         // labeled counter: one time series per draft position
-        if (!res_task->n_accepted_per_pos_total.empty()) {
+        if (!snap.n_accepted_per_pos_total.empty()) {
             prometheus << "# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total"
                           " Accepted tokens per draft position\n"
                        << "# TYPE llamacpp:spec_decode_num_accepted_tokens_per_pos_total counter\n";
-            for (size_t i = 0; i < res_task->n_accepted_per_pos_total.size(); i++) {
+            for (size_t i = 0; i < snap.n_accepted_per_pos_total.size(); i++) {
                 prometheus << "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\""
-                           << i << "\"} " << res_task->n_accepted_per_pos_total[i] << "\n";
+                           << i << "\"} " << snap.n_accepted_per_pos_total[i] << "\n";
             }
         }
 
-        res->headers["Process-Start-Time-Unix"] = std::to_string(res_task->t_start);
+        res->headers["Process-Start-Time-Unix"] = std::to_string(snap.t_start);
         res->content_type = "text/plain; version=0.0.4";
         res->status = 200;
         res->data = prometheus.str();
@@ -5011,45 +5240,24 @@ void server_routes::init_routes() {
     };
 
     this->get_slots = [this](const server_http_req & req) {
-        auto res = create_response();
+        auto res = create_response(true);
         if (!params.endpoint_slots) {
             res->error(format_error_response("This server does not support slots endpoint. Start it with `--slots`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
 
-        // request slots data using task queue
-        {
-            server_task task(SERVER_TASK_TYPE_METRICS);
-            task.id = res->rd.get_new_id();
-            res->rd.post_task(std::move(task), true); // high-priority task
-        }
-
-        // get the result
-        auto result = res->rd.next(req.should_stop);
-        if (!result) {
-            // connection was closed
-            GGML_ASSERT(req.should_stop());
-            return res;
-        }
-
-        if (result->is_error()) {
-            res->error(result->to_json());
-            return res;
-        }
-
-        // TODO: get rid of this dynamic_cast
-        auto * res_task = dynamic_cast<server_task_result_metrics*>(result.get());
-        GGML_ASSERT(res_task != nullptr);
+        int n_idle_slots = 0;
+        json slots_data = ctx_server.get_slots_data(n_idle_slots);
 
         // optionally return "fail_on_no_slot" error
         if (!req.get_param("fail_on_no_slot").empty()) {
-            if (res_task->n_idle_slots == 0) {
+            if (n_idle_slots == 0) {
                 res->error(format_error_response("no slot available", ERROR_TYPE_UNAVAILABLE));
                 return res;
             }
         }
 
-        res->ok(res_task->slots_data);
+        res->ok(slots_data);
         return res;
     };
 

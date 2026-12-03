@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <unordered_map>
@@ -3410,6 +3412,10 @@ struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, 
     }
 
     if (dry_enabled && seq_breakers != nullptr && num_breakers > 0) {
+        static std::mutex breaker_cache_mutex;
+        static std::map<std::pair<uint32_t, std::string>, std::unordered_multimap<llama_token, std::vector<llama_token>>> breaker_cache;
+        const uint32_t n_vocab = vocab ? vocab->n_tokens() : 0;
+
         // Process sequence breakers
         for (size_t i = 0; i < num_breakers; ++i) {
             if (seq_breakers[i] == nullptr || std::strlen(seq_breakers[i]) == 0) {
@@ -3428,7 +3434,19 @@ struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, 
                 sequence_break.resize(MAX_CHAR_LEN);
             }
 
-            get_overlapping_token_sequences(*vocab, sequence_break, processed_breakers, MAX_SEQ_LEN);
+            if (n_vocab > 1) {
+                std::lock_guard<std::mutex> lock(breaker_cache_mutex);
+                auto key = std::make_pair(n_vocab, sequence_break);
+                auto it = breaker_cache.find(key);
+                if (it == breaker_cache.end()) {
+                    std::unordered_multimap<llama_token, std::vector<llama_token>> single_breaker;
+                    get_overlapping_token_sequences(*vocab, sequence_break, single_breaker, MAX_SEQ_LEN);
+                    it = breaker_cache.emplace(std::move(key), std::move(single_breaker)).first;
+                }
+                processed_breakers.insert(it->second.begin(), it->second.end());
+            } else {
+                get_overlapping_token_sequences(*vocab, sequence_break, processed_breakers, MAX_SEQ_LEN);
+            }
         }
     }
 

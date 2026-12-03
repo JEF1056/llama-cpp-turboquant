@@ -1187,9 +1187,11 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
         // Tool call parser
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
+            // shortcut: accept "</parameter>\n" with or without a leading "\n" so empty/single-line string args do not swallow "</parameter>\n" after arg_open consumes ">\n"
+            auto arg_close  = p.tool_arg_close(p.optional(p.literal("\n")) + p.literal("</parameter>\n"));
             auto arg_string = p.rule("xml-arg-string",
-                p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
+                p.ac(p.tool_arg_string_value(p.until_one_of({ "\n</parameter>\n", "</parameter>\n" })) + arg_close,
+                     "</parameter>\n"));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](const json & tool) {
@@ -1217,11 +1219,20 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
                     (is_required ? required_args : optional_args).push_back(arg_rule);
                 });
 
-                // Accept required arguments in any order, as Qwen does not always adhere to the
-                // order provided.
-                auto args = p.permute("tool-" + name + "-args", required_args);
-                if (!optional_args.empty()) {
-                    args = args + p.zero_or_more(p.choice(optional_args));
+                // Accept required and optional arguments in any interleaved order, as Qwen does not always adhere to schema order.
+                common_peg_parser args = p.eps();
+                if (optional_args.empty()) {
+                    args = p.permute("tool-" + name + "-args", required_args);
+                } else if (required_args.empty()) {
+                    args = p.zero_or_more(p.choice(optional_args));
+                } else {
+                    auto opt_loop = p.zero_or_more(p.choice(optional_args));
+                    std::vector<common_peg_parser> req_with_opt;
+                    req_with_opt.reserve(required_args.size());
+                    for (const auto & r : required_args) {
+                        req_with_opt.push_back(r + opt_loop);
+                    }
+                    args = opt_loop + p.permute("tool-" + name + "-args", req_with_opt);
                 }
 
                 auto func = p.tool(p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">\n") +
@@ -2922,8 +2933,8 @@ static void func_args_not_string(json & messages) {
                     if (args.is_string()) {
                         try {
                             args = json::parse(args.get<std::string>());
-                        } catch (const std::exception & e) {
-                            throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
+                        } catch (const std::exception &) {
+                            args = json::object({{"_raw", args.get<std::string>()}});
                         }
                     }
                 }
@@ -3655,6 +3666,10 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         mapper = std::make_unique<common_chat_peg_mapper>(msg);
     }
     mapper->from_ast(ctx.ast, result);
+    if (!is_partial) {
+        // Close truncated tool call quotes/braces only on final parse so streaming diffs stay prefix-monotonic.
+        mapper->close_incomplete_tool_calls();
+    }
 
     if (ctx.is_debug()) {
         fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());

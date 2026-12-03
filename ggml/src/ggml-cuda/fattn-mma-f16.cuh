@@ -1030,6 +1030,73 @@ static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile_flat(
     }
 }
 
+// turbo2 flat tile loader: one lane decodes 32 consecutive values (four aligned uint4) per iteration
+// from 8 packed bytes (four 16-bit loads), so a 256-wide row is eight lanes of contiguous packed reads.
+template<int stride_tile, bool swz, int nbatch_fa, int nthreads, int D2, bool oob_check>
+static __device__ __forceinline__ void flash_attn_ext_turbo2_load_tile_flat(
+        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int i_sup) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid = threadIdx.y * warp_size + threadIdx.x;
+    constexpr int half2_per_chunk = 16;
+    static_assert(D2 % half2_per_chunk == 0, "D2 must be a multiple of 16");
+    constexpr int chunks_per_row = D2 / half2_per_chunk;
+    constexpr int nchunks = nbatch_fa * chunks_per_row;
+
+    for (int linear = tid; linear < nchunks; linear += nthreads) {
+        const int row = linear / chunks_per_row;
+        const int chunk = linear - row * chunks_per_row;
+        const int col = chunk * half2_per_chunk;
+        if (oob_check && row >= i_sup) {
+#pragma unroll
+            for (int c = 0; c < half2_per_chunk; c += 4) {
+                turbo_store_u4<stride_tile, swz>(tile_KV, row, col + c, uint4{});
+            }
+            continue;
+        }
+
+        const char * row_ptr = KV_raw + (int64_t) row * stride_bytes;
+        const int j0 = 2 * (col_offset + col);
+        const block_turbo2_0 * blk = (const block_turbo2_0 *) row_ptr + j0 / QK_TURBO2;
+        const int in_blk = j0 % QK_TURBO2;
+        const uint16_t * qsp = (const uint16_t *) (blk->qs + in_blk / 4);
+        float norm; uint16_t q[4];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        norm = __half2float(__ldcs((const half *) &blk->norm));
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            q[w] = __ldcs(qsp + w);
+        }
+#else
+        norm = __half2float(blk->norm);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            q[w] = qsp[w];
+        }
+#endif
+
+        const uint32_t W0 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_2BIT_FATTN[0] * norm, TURBO_CENTROIDS_2BIT_FATTN[1] * norm));
+        const uint32_t W1 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_2BIT_FATTN[2] * norm, TURBO_CENTROIDS_2BIT_FATTN[3] * norm));
+        const uint32_t T_lo = __byte_perm(W0, W1, 0x6420), T_hi = __byte_perm(W0, W1, 0x7531);
+
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t b0 = q[w] & 0xFFu;
+            const uint32_t b1 = q[w] >> 8;
+            const uint32_t sel0 = (b0 & 0x03u) | ((b0 & 0x0Cu) << 2) | ((b0 & 0x30u) << 4) | ((b0 & 0xC0u) << 6);
+            const uint32_t sel1 = (b1 & 0x03u) | ((b1 & 0x0Cu) << 2) | ((b1 & 0x30u) << 4) | ((b1 & 0xC0u) << 6);
+            const uint32_t lo0 = __byte_perm(T_lo, 0u, sel0), hi0 = __byte_perm(T_hi, 0u, sel0);
+            const uint32_t lo1 = __byte_perm(T_lo, 0u, sel1), hi1 = __byte_perm(T_hi, 0u, sel1);
+            uint4 decoded;
+            decoded.x = __byte_perm(lo0, hi0, 0x5140);
+            decoded.y = __byte_perm(lo0, hi0, 0x7362);
+            decoded.z = __byte_perm(lo1, hi1, 0x5140);
+            decoded.w = __byte_perm(lo1, hi1, 0x7362);
+            turbo_store_u4<stride_tile, swz>(tile_KV, row, col + 4*w, decoded);
+        }
+    }
+}
+
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
@@ -1213,9 +1280,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             static_assert(nbatch_K2 == DKQ/2, "turbo MMA load assumes full-row K tiles (nbatch_K2==DKQ/2)");
             constexpr int nthreads_turbo = nwarps * ggml_cuda_get_physical_warp_size();
             const char * K_raw = (const char *) K_h2 + int64_t(k_VKQ_0) * stride_K;
+            (void) k0_diff;
             if constexpr (type_K == GGML_TYPE_TURBO4_0) {
-                flash_attn_ext_turbo4_load_tile<stride_tile_K, swz_K, nbatch_fa, nthreads_turbo, oob_check>
-                    (K_raw, tile_K, k0_diff, stride_K, k0_start, k_VKQ_sup);
+                flash_attn_ext_turbo4_load_tile_flat<stride_tile_K, swz_K, nbatch_fa, nthreads_turbo, DKQ/2, oob_check>
+                    (K_raw, tile_K, stride_K, k0_start, k_VKQ_sup);
             } else if constexpr (type_K == GGML_TYPE_TURBO6_0) {
                 flash_attn_ext_turbo6_load_tile<stride_tile_K, swz_K, nbatch_fa, nthreads_turbo, DKQ/2, oob_check>
                     (K_raw, tile_K, stride_K, k0_start, k_VKQ_sup);
@@ -1226,8 +1294,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 flash_attn_ext_turbo3_load_tile<stride_tile_K, swz_K, nbatch_fa, nthreads_turbo, oob_check>
                     (K_raw, tile_K, k0_diff, stride_K, k0_start, k_VKQ_sup);
             } else {
-                flash_attn_ext_turbo2_load_tile<stride_tile_K, swz_K, nbatch_fa, nthreads_turbo, oob_check>
-                    (K_raw, tile_K, k0_diff, stride_K, k0_start, k_VKQ_sup);
+                flash_attn_ext_turbo2_load_tile_flat<stride_tile_K, swz_K, nbatch_fa, nthreads_turbo, DKQ/2, oob_check>
+                    (K_raw, tile_K, stride_K, k0_start, k_VKQ_sup);
             }
             __syncthreads();
         } else if constexpr (nstages <= 1) {
@@ -1593,15 +1661,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             static_assert(nbatch_V2 == DV/2, "turbo MMA load assumes full-row V tiles (nbatch_V2==DV/2)");
             constexpr int nthreads_turbo = nwarps * ggml_cuda_get_physical_warp_size();
             const char * V_raw = (const char *) V_h2 + int64_t(k_VKQ_0) * stride_V;
+            (void) i0_diff;
             if constexpr (type_V == GGML_TYPE_TURBO4_0) {
-                if constexpr (type_K == GGML_TYPE_TURBO5_0 || type_K == GGML_TYPE_TURBO6_0) {
-                    // turbo6/turbo5 K only ever pairs with full-row V tiles, so the wider flat loader applies
-                    flash_attn_ext_turbo4_load_tile_flat<stride_tile_V, swz_V, nbatch_fa, nthreads_turbo, DV/2, oob_check>
-                        (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
-                } else {
-                    flash_attn_ext_turbo4_load_tile<stride_tile_V, swz_V, nbatch_fa, nthreads_turbo, oob_check>
-                        (V_raw, tile_V, i0_diff/2, stride_V, i0_start/2, k_VKQ_sup);
-                }
+                flash_attn_ext_turbo4_load_tile_flat<stride_tile_V, swz_V, nbatch_fa, nthreads_turbo, DV/2, oob_check>
+                    (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
             } else if constexpr (type_V == GGML_TYPE_TURBO6_0) {
                 flash_attn_ext_turbo6_load_tile<stride_tile_V, swz_V, nbatch_fa, nthreads_turbo, DV/2, oob_check>
                     (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
@@ -1612,8 +1675,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 flash_attn_ext_turbo3_load_tile<stride_tile_V, swz_V, nbatch_fa, nthreads_turbo, oob_check>
                     (V_raw, tile_V, i0_diff/2, stride_V, i0_start/2, k_VKQ_sup);
             } else {
-                flash_attn_ext_turbo2_load_tile<stride_tile_V, swz_V, nbatch_fa, nthreads_turbo, oob_check>
-                    (V_raw, tile_V, i0_diff/2, stride_V, i0_start/2, k_VKQ_sup);
+                flash_attn_ext_turbo2_load_tile_flat<stride_tile_V, swz_V, nbatch_fa, nthreads_turbo, DV/2, oob_check>
+                    (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
             }
             __syncthreads();
         } else if constexpr (nstages <= 1) {
@@ -2648,6 +2711,45 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(
 #else
     using fattn_kernel_ptr_t = fattn_kernel_t;
 #endif // defined(GGML_USE_HIP)
+    // In-SMEM dequantization for D=256 turbo4/turbo2 KV cache avoids allocating a 4 KiB/tok global f16_extra buffer.
+    if constexpr (DKQ == 256 && DV == 256 && !output_partial) {
+        const ggml_tensor * K = dst->src[1];
+        const ggml_tensor * V = dst->src[2];
+        if (logit_softcap == 0.0f &&
+            ((K->type == GGML_TYPE_TURBO4_0 && (V->type == GGML_TYPE_TURBO2_0 || V->type == GGML_TYPE_TURBO4_0)) ||
+             (K->type == GGML_TYPE_TURBO2_0 && V->type == GGML_TYPE_TURBO2_0))) {
+            const size_t nbytes_shared_turbo = std::max(nbytes_shared_combine, Q_in_reg ?
+                std::max(nbytes_shared_Q,  nbytes_shared_KV_1stage + nbytes_shared_mask) :
+                         nbytes_shared_Q + nbytes_shared_KV_1stage + nbytes_shared_mask);
+            fattn_kernel_t fattn_kernel_turbo;
+            if (K->type == GGML_TYPE_TURBO2_0) {
+                fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, false>;
+                static bool shared_memory_limit_raised_t22[GGML_CUDA_MAX_DEVICES] = {false};
+                if (!shared_memory_limit_raised_t22[id]) {
+                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
+                    shared_memory_limit_raised_t22[id] = true;
+                }
+            } else if (V->type == GGML_TYPE_TURBO2_0) {
+                fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0, false>;
+                static bool shared_memory_limit_raised_t42[GGML_CUDA_MAX_DEVICES] = {false};
+                if (!shared_memory_limit_raised_t42[id]) {
+                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
+                    shared_memory_limit_raised_t42[id] = true;
+                }
+            } else {
+                fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, false>;
+                static bool shared_memory_limit_raised_t44[GGML_CUDA_MAX_DEVICES] = {false};
+                if (!shared_memory_limit_raised_t44[id]) {
+                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
+                    shared_memory_limit_raised_t44[id] = true;
+                }
+            }
+            launch_fattn<DV, ncols1, ncols2>
+                (ctx, dst, fattn_kernel_turbo, nwarps, nbytes_shared_turbo, nbatch_fa, false, false, true, false, warp_size_host,
+                 nullptr, nullptr);
+            return;
+        }
+    }
     fattn_kernel_t fattn_kernel;
     bool use_sparse = false;
     if (logit_softcap == 0.0f) {
