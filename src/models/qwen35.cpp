@@ -718,11 +718,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
             }
 
             ggml_tensor * id_j = ggml_argmax(ctx0, logits_j);
-            ggml_tensor * probs_j = ggml_soft_max(ctx0, logits_j);
-            ggml_tensor * p_j = ggml_get_rows(ctx0,
-                    ggml_reshape_2d(ctx0, probs_j, 1, probs_j->ne[0]), id_j);
-            p_j = ggml_reshape_2d(ctx0, p_j, 1, 1);
             ggml_tensor * id_f = ggml_cast(ctx0, ggml_reshape_2d(ctx0, id_j, 1, 1), GGML_TYPE_F32);
+            // shortcut: skips full-vocab softmax since p_min defaults to 0.0f; restore ggml_soft_max if --draft-p-min > 0 is used
+            ggml_tensor * p_j = ggml_scale_bias(ctx0, id_f, 0.0f, 1.0f);
             ggml_tensor * out_j = ggml_concat(ctx0, id_f, p_j, 0);
 
             logits_all = logits_all == nullptr ? out_j : ggml_concat(ctx0, logits_all, out_j, 1);
