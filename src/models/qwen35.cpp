@@ -634,6 +634,16 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
 
             ggml_tensor * mask_b = ggml_view_2d(ctx0, kq_mask, n_kv, width, kq_mask->nb[1], (size_t) row0*kq_mask->nb[1]);
 
+            if (k_view->type == GGML_TYPE_TURBO3_0 || k_view->type == GGML_TYPE_TURBO4_0 || k_view->type == GGML_TYPE_TURBO2_0 || k_view->type == GGML_TYPE_TURBO5_0 || k_view->type == GGML_TYPE_TURBO6_0) {
+                if (Q_b->ne[0] % 128 != 0) {
+                    const int64_t pad = ((Q_b->ne[0] + 127) / 128) * 128 - Q_b->ne[0];
+                    Q_b = ggml_pad(ctx0, Q_b, pad, 0, 0, 0);
+                }
+                if (!ggml_is_contiguous(Q_b)) { Q_b = ggml_cont(ctx0, Q_b); }
+                ggml_tensor * innerq_scale = mctx_kv->get_turbo_innerq_scale_inv();
+                Q_b = ggml_turbo_wht(ctx0, Q_b, 0, 0, innerq_scale);
+            }
+
             cur_b = build_attn_mha(Q_b, k_view, v_view, nullptr, mask_b, nullptr, nullptr, 0, kq_scale, il);
 
             cur_b = ggml_mul(ctx0, cur_b, ggml_sigmoid(ctx0, gate_b));
