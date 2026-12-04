@@ -353,7 +353,7 @@ llama_kv_cache::llama_kv_cache(
     // Skip Boundary V q8_0 promotion on 1-layer MTP draft caches so --cache-type-v-draft is honored
     const int kv_adaptive_mode = llama_kv_cache_turbo_layer_adaptive_mode(
             type_v, kv_stream_layer_count < 8 ? kv_stream_layer_count : hparams.n_layer());
-    if (kv_adaptive_mode != 0 && kv_stream_stage_bytes != 0 && !hparams.no_alloc) {
+    if (kv_adaptive_mode != 0 && kv_stream_stage_bytes != 0 && !model.no_alloc()) {
         throw std::runtime_error("block KV streaming (--kv-stream-arena-mib) requires uniform KV types across all layers; TURBO_LAYER_ADAPTIVE is not supported");
     }
 
@@ -434,7 +434,7 @@ llama_kv_cache::llama_kv_cache(
 
             dev_name = ggml_backend_dev_name(dev);
 
-            if (kv_stream_stage_bytes != 0 && !hparams.no_alloc) {
+            if (kv_stream_stage_bytes != 0 && !model.no_alloc()) {
                 if (kv_stream_dev != nullptr && kv_stream_dev != dev) {
                     throw std::runtime_error("block KV streaming requires every attention layer on one CUDA device");
                 }
@@ -718,7 +718,7 @@ llama_kv_cache::llama_kv_cache(
             ggml_backend_buffer_clear(buf, 0);
 
             // Fill turbo rotation matrices AFTER buffer clear (clear zeroes everything)
-            if (turbo_rotation != nullptr && turbo_rotation->buffer != nullptr && !model.hparams.no_alloc) {
+            if (turbo_rotation != nullptr && turbo_rotation->buffer != nullptr && !model.no_alloc()) {
                 #include "turbo-rotation-data.h"
                 // ggml is column-major; C arrays are row-major. Storing a row-major matrix
                 // into ggml implicitly transposes it. ggml_mul_mat(A, x) computes A^T @ x.
@@ -909,7 +909,7 @@ void llama_kv_cache::clear(bool data) {
         }
 
         // Re-initialize turbo rotation matrices after buffer clear (clear zeroes everything)
-        if (turbo_rotation != nullptr && turbo_rotation->buffer != nullptr && !model.hparams.no_alloc) {
+        if (turbo_rotation != nullptr && turbo_rotation->buffer != nullptr && !model.no_alloc()) {
             #include "turbo-rotation-data.h"
             ggml_backend_tensor_set(turbo_rotation, TURBO_ROTATION_R, 0, 128 * 128 * sizeof(float));
             ggml_backend_tensor_set(turbo_rotation_inv, TURBO_ROTATION_RT, 0, 128 * 128 * sizeof(float));

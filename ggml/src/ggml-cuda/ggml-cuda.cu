@@ -103,10 +103,10 @@
 #include <unordered_set>
 #include <vector>
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include(<nvml.h>)
 #include "ggml-backend-dl.h"
 #include <nvml.h>
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include(<nvml.h>)
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
@@ -323,7 +323,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
     }
     total_vram = 0;
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include(<nvml.h>)
 #if defined(_WIN32)
     // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
     dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
@@ -379,7 +379,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
         return prefer_fp32_acc;
     };
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#else
+    const auto should_use_fp32_acc = [&](const cudaDeviceProp & /*prop*/, const int cc) {
+        return cc == GGML_CUDA_CC_GB10;
+    };
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include(<nvml.h>)
 
     std::vector<std::pair<int, std::string>> turing_devices_without_mma;
     for (int id = 0; id < info.device_count; ++id) {
@@ -481,12 +485,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
 #endif  // defined(GGML_USE_HIP)
     }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include(<nvml.h>)
     if (nvml_initialized) {
         (void) shutdown();
     }
     library.reset();
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include(<nvml.h>)
 
     if (ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_TURING) >= GGML_CUDA_CC_TURING && !turing_devices_without_mma.empty()) {
         GGML_LOG_INFO("The following devices will have suboptimal performance due to a lack of tensor cores:\n");
@@ -1630,9 +1634,11 @@ static size_t ggml_backend_cuda_phase_arena_buffer_type_alloc_size(
 static const ggml_backend_buffer_type_i ggml_backend_cuda_phase_arena_buffer_type_interface = {
     /* .get_name         = */ ggml_backend_cuda_phase_arena_buffer_type_get_name,
     /* .alloc_buffer     = */ ggml_backend_cuda_phase_arena_buffer_type_alloc,
+    /* .alloc_buffer_n   = */ NULL,
     /* .get_alignment    = */ ggml_backend_cuda_phase_arena_buffer_type_alignment,
     /* .get_max_size     = */ nullptr,
     /* .get_alloc_size   = */ ggml_backend_cuda_phase_arena_buffer_type_alloc_size,
+    /* .get_alloc_size_n = */ NULL,
     /* .is_host          = */ nullptr,
 };
 
@@ -2340,9 +2346,11 @@ static bool ggml_backend_cuda_kv_stream_buffer_is_host(ggml_backend_buffer_type_
 static const ggml_backend_buffer_type_i ggml_backend_cuda_kv_stream_buffer_type_interface = {
     /* .get_name         = */ ggml_backend_cuda_kv_stream_buffer_type_name,
     /* .alloc_buffer     = */ ggml_backend_cuda_kv_stream_buffer_alloc,
+    /* .alloc_buffer_n   = */ NULL,
     /* .get_alignment    = */ ggml_backend_cuda_kv_stream_buffer_alignment,
     /* .get_max_size     = */ nullptr,
     /* .get_alloc_size   = */ ggml_backend_cuda_kv_stream_buffer_alloc_size,
+    /* .get_alloc_size_n = */ NULL,
     /* .is_host          = */ ggml_backend_cuda_kv_stream_buffer_is_host,
 };
 
@@ -3497,7 +3505,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         // Fused TQ weight mul_mat with pre-rotated activations via warp shuffle WHT
         // Handles ne[1]=1 (decode) and ne[1]≤8 (multi-token / speculative decoding)
         ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);
-        return;
+        return false;
     }
     if (is_tq_weight && tq_fast_path_ok
             && (amd_mfma_available(cc) || amd_wmma_available(cc) || GGML_CUDA_CC_IS_RDNA2(cc))
@@ -3509,12 +3517,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         } else {
             ggml_cuda_mul_mat_tq4_1s_mmq(ctx, src0, src1, dst);
         }
-        return;
+        return false;
     }
     if (is_tq_weight && tq_fast_path_ok && src0->type == GGML_TYPE_TQ4_1S) {
         // Large prefill: runtime TQ4_1S -> q8_0 scratch conversion + cuBLAS
         ggml_cuda_mul_mat_tq4_1s_cublas(ctx, src0, src1, dst);
-        return;
+        return false;
     }
 
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -4509,11 +4517,6 @@ bool ggml_backend_cuda_graph_reset(ggml_backend_t backend) {
 #endif
     cuda_ctx->stream_context().reset();
     return true;
-}
-
-static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
-    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
-           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -5995,7 +5998,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                                ) || (
                                    op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F16
                                )
-                           ) &&
+                           )
                        ) &&
                        (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
             }

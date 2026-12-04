@@ -583,7 +583,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
         // per-step causal masks: row j of the stock kq mask (the mask builder pads
         // masks to exactly n_tokens rows, so plain row views work)
-        ggml_tensor * kq_mask = inp_attn->get_kq_mask();
+        ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
+        ggml_tensor * kv_rows = inp_attn->self_attn_mask.rows;
         const int64_t n_kv = kq_mask->ne[0];
 
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
@@ -597,7 +598,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             ggml_tensor * h_norm_b = build_norm(h_in, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
             ggml_tensor * e_norm_b = build_norm(tok_in, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
 
-            return build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm_b, h_norm_b, 0), layer.nextn.eh_proj_s);
+            return build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm_b, h_norm_b, 0));
         };
 
         // one MTP block over `width` projected rows starting at batch row `row0`;
@@ -610,7 +611,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
             cur_b = build_norm(cur_b, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
 
-            ggml_tensor * Qfull_b = build_lora_mm(layer.wq, cur_b, layer.wq_s);
+            auto [Qfull_b, K_b, V_b] = build_qkv(layer, cur_b,
+                    n_embd_head * 2, n_head,
+                    n_embd_head,     n_head_kv,
+                    n_embd_head,     n_head_kv,
+                    il, false);
 
             ggml_tensor * Q_b = ggml_view_3d(ctx0, Qfull_b,
                     n_embd_head, n_head, width,
@@ -626,11 +631,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                     ggml_element_size(Qfull_b) * n_embd_head);
             gate_b = ggml_cont_2d(ctx0, gate_b, n_embd_head * n_head, width);
 
-            ggml_tensor * K_b = build_lora_mm(layer.wk, cur_b, layer.wk_s);
             K_b = ggml_reshape_3d(ctx0, K_b, n_embd_head, n_head_kv, width);
             K_b = build_norm(K_b, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
 
-            ggml_tensor * V_b = build_lora_mm(layer.wv, cur_b, layer.wv_s);
             V_b = ggml_reshape_3d(ctx0, V_b, n_embd_head, n_head_kv, width);
 
             // M-RoPE positions are section-major: [dim0 x n_tokens, dim1 x n_tokens, ...]
@@ -638,12 +641,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                     (size_t) n_tokens*inp_pos->nb[0], (size_t) row0*inp_pos->nb[0]));
             pos_b = ggml_reshape_1d(ctx0, pos_b, 4*width);
 
-            Q_b = ggml_rope_multi(ctx0, Q_b, pos_b, nullptr,
-                    n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
-            K_b = ggml_rope_multi(ctx0, K_b, pos_b, nullptr,
-                    n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
+            Q_b = build_rope(Q_b, pos_b, il);
+            K_b = build_rope(K_b, pos_b, il);
 
             ggml_build_forward_expand(gf, Q_b);
             ggml_build_forward_expand(gf, V_b);
@@ -674,10 +673,12 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                 Q_b = ggml_turbo_wht(ctx0, Q_b, 0, 0, innerq_scale);
             }
 
-            cur_b = build_attn_mha(Q_b, k_view, v_view, nullptr, mask_b, nullptr, nullptr, 0, kq_scale, il);
+            ggml_tensor * k_scale = mctx_kv->get_k_scale(il);
+            ggml_tensor * v_scale = mctx_kv->get_v_scale(il);
+            cur_b = build_attn_mha(Q_b, k_view, v_view, mask_b, kv_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, k_scale, v_scale);
 
             cur_b = ggml_mul(ctx0, cur_b, ggml_sigmoid(ctx0, gate_b));
-            cur_b = build_lora_mm(layer.wo, cur_b, layer.wo_s);
+            cur_b = build_lora_mm(layer.wo, cur_b);
 
             cur_b = ggml_add(ctx0, cur_b, inpSA_b);
 
@@ -685,9 +686,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             cur_b = build_norm(cur_b, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
 
             cur_b = build_ffn(cur_b,
-                    layer.ffn_up,   nullptr, layer.ffn_up_s,
-                    layer.ffn_gate, nullptr, layer.ffn_gate_s,
-                    layer.ffn_down, nullptr, layer.ffn_down_s,
+                    layer.ffn_up,   nullptr,
+                    layer.ffn_gate, nullptr,
+                    layer.ffn_down, nullptr,
                     nullptr,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
 
@@ -728,7 +729,6 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             ggml_tensor * h_next_j = build_norm(cur_j, head_norm_w2, nullptr, LLM_NORM_RMS, -1);
 
             ggml_tensor * head_w2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-            ggml_tensor * head_s2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
 
             static const int64_t n_sub_env = [] {
                 const char * env = getenv("LLAMA_SPEC_CHAIN_SUB");
@@ -740,11 +740,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
                 ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w2,
                         head_w2->ne[0], n_sub_env, head_w2->nb[1], 0);
                 logits_j = ggml_mul_mat(ctx0, head_sub, h_next_j);
-                if (head_s2 != nullptr) {
-                    logits_j = ggml_mul(ctx0, logits_j, head_s2);
-                }
             } else {
-                logits_j = build_lora_mm(head_w2, h_next_j, head_s2);
+                logits_j = build_lora_mm(head_w2, h_next_j);
             }
 
             ggml_tensor * id_j = ggml_argmax(ctx0, logits_j);

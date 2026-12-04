@@ -640,7 +640,6 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
             cols[s*n_conv + c] = n_rep + c;
         }
     }
->>>>>>> ggml/master
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
@@ -3658,10 +3657,6 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
-
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     // TurboQuant pre-rotate-queries: O(d log d) WHT rotation via custom op
     // Q shape: (n_embd_head, n_head, n_tokens)

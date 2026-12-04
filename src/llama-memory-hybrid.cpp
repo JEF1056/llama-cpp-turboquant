@@ -56,6 +56,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         nullptr,
         "",
+        false,
         kv_stream_stage_bytes,
         kv_stream_phase_arena,
         kv_stream_maximum_pool_bytes

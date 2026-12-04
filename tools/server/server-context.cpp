@@ -1408,25 +1408,25 @@ private:
         metrics_snapshot.n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
         metrics_snapshot.t_start             = metrics.t_start;
 
-        metrics_snapshot.n_prompt_tokens_processed_total = metrics.n_prompt_tokens_processed_total;
-        metrics_snapshot.t_prompt_processing_total       = metrics.t_prompt_processing_total;
-        metrics_snapshot.n_tokens_predicted_total        = metrics.n_tokens_predicted_total;
-        metrics_snapshot.t_tokens_generation_total       = metrics.t_tokens_generation_total;
+        metrics_snapshot.n_prompt_tokens_processed_total = metrics.prompt.count;
+        metrics_snapshot.t_prompt_processing_total       = metrics.prompt.time;
+        metrics_snapshot.n_tokens_predicted_total        = metrics.predict.count;
+        metrics_snapshot.t_tokens_generation_total       = metrics.predict.time;
 
         metrics_snapshot.n_tokens_max = metrics.n_tokens_max;
 
-        metrics_snapshot.n_prompt_tokens_processed = metrics.n_prompt_tokens_processed;
-        metrics_snapshot.t_prompt_processing       = metrics.t_prompt_processing;
-        metrics_snapshot.n_tokens_predicted        = metrics.n_tokens_predicted;
-        metrics_snapshot.t_tokens_generation       = metrics.t_tokens_generation;
+        metrics_snapshot.n_prompt_tokens_processed = metrics.prompt_bucket.count;
+        metrics_snapshot.t_prompt_processing       = metrics.prompt_bucket.time;
+        metrics_snapshot.n_tokens_predicted        = metrics.predict_bucket.count;
+        metrics_snapshot.t_tokens_generation       = metrics.predict_bucket.time;
 
-        metrics_snapshot.n_decode_total          = metrics.n_decode_total;
-        metrics_snapshot.n_busy_slots_total      = metrics.n_busy_slots_total;
+        metrics_snapshot.n_decode_total          = metrics.n_decode;
+        metrics_snapshot.n_busy_slots_total      = metrics.n_busy_slots;
 
-        metrics_snapshot.n_draft_tokens_total      = metrics.n_draft_tokens_total;
-        metrics_snapshot.n_draft_accepted_total    = metrics.n_draft_accepted_total;
-        metrics_snapshot.n_draft_verif_steps_total = metrics.n_draft_verif_steps_total;
-        metrics_snapshot.n_accepted_per_pos_total  = metrics.n_accepted_per_pos_total;
+        metrics_snapshot.n_draft_tokens_total      = metrics.n_draft_tokens;
+        metrics_snapshot.n_draft_accepted_total    = metrics.n_draft_accepted;
+        metrics_snapshot.n_draft_verif_steps_total = metrics.n_draft_verif_steps;
+        metrics_snapshot.n_accepted_per_pos_total  = metrics.n_accepted_per_pos;
     }
 
     server_metrics_snapshot get_metrics_snapshot() const {
@@ -3072,7 +3072,7 @@ private:
     // llama_state_seq file format. persist them in a sidecar file so that
     // action=restore in a fresh process can roll back mid-prompt (e.g. after a
     // BPE boundary re-tokenization of the prompt tail) instead of re-prefilling.
-    static bool checkpoints_save_sidecar(const std::list<common_prompt_checkpoint> & checkpoints, const std::string & filepath) {
+    static bool checkpoints_save_sidecar(const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints, const std::string & filepath) {
         FILE * f = fopen(filepath.c_str(), "wb");
         if (f == nullptr) {
             return false;
@@ -3089,26 +3089,26 @@ private:
         ok = ok && fwrite(&count,   sizeof(count),   1, f) == 1;
 
         for (const auto & cur : checkpoints) {
-            const int64_t  n_tokens = cur.n_tokens;
-            const int32_t  pos_min  = cur.pos_min;
-            const int32_t  pos_max  = cur.pos_max;
-            const uint64_t n_tgt    = cur.data_tgt.size();
-            const uint64_t n_dft    = cur.data_dft.size();
+            const int64_t  n_tokens = cur->n_tokens;
+            const int32_t  pos_min  = cur->pos_min;
+            const int32_t  pos_max  = cur->pos_max;
+            const uint64_t n_tgt    = cur->data_tgt.size();
+            const uint64_t n_dft    = cur->data_dft.size();
 
             ok = ok && fwrite(&n_tokens, sizeof(n_tokens), 1, f) == 1;
             ok = ok && fwrite(&pos_min,  sizeof(pos_min),  1, f) == 1;
             ok = ok && fwrite(&pos_max,  sizeof(pos_max),  1, f) == 1;
             ok = ok && fwrite(&n_tgt,    sizeof(n_tgt),    1, f) == 1;
             ok = ok && fwrite(&n_dft,    sizeof(n_dft),    1, f) == 1;
-            ok = ok && (n_tgt == 0 || fwrite(cur.data_tgt.data(), 1, n_tgt, f) == n_tgt);
-            ok = ok && (n_dft == 0 || fwrite(cur.data_dft.data(), 1, n_dft, f) == n_dft);
+            ok = ok && (n_tgt == 0 || fwrite(cur->data_tgt.data(), 1, n_tgt, f) == n_tgt);
+            ok = ok && (n_dft == 0 || fwrite(cur->data_dft.data(), 1, n_dft, f) == n_dft);
         }
 
         fclose(f);
         return ok;
     }
 
-    static bool checkpoints_load_sidecar(std::list<common_prompt_checkpoint> & checkpoints, const std::string & filepath) {
+    static bool checkpoints_load_sidecar(std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints, const std::string & filepath) {
         FILE * f = fopen(filepath.c_str(), "rb");
         if (f == nullptr) {
             return false;
@@ -3121,28 +3121,31 @@ private:
                   fread(&count,   sizeof(count),   1, f) == 1 &&
                   magic == 0x4C434B50 && version == 1 && count <= 1024;
 
-        std::list<common_prompt_checkpoint> loaded;
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> loaded;
 
         for (uint32_t i = 0; ok && i < count; ++i) {
-            auto & cur = loaded.emplace_back();
+            auto cur = std::make_shared<common_prompt_checkpoint>();
 
             uint64_t n_tgt = 0;
             uint64_t n_dft = 0;
 
-            ok = ok && fread(&cur.n_tokens, sizeof(cur.n_tokens), 1, f) == 1;
-            ok = ok && fread(&cur.pos_min,  sizeof(cur.pos_min),  1, f) == 1;
-            ok = ok && fread(&cur.pos_max,  sizeof(cur.pos_max),  1, f) == 1;
-            ok = ok && fread(&n_tgt,        sizeof(n_tgt),        1, f) == 1;
-            ok = ok && fread(&n_dft,        sizeof(n_dft),        1, f) == 1;
+            ok = ok && fread(&cur->n_tokens, sizeof(cur->n_tokens), 1, f) == 1;
+            ok = ok && fread(&cur->pos_min,  sizeof(cur->pos_min),  1, f) == 1;
+            ok = ok && fread(&cur->pos_max,  sizeof(cur->pos_max),  1, f) == 1;
+            ok = ok && fread(&n_tgt,         sizeof(n_tgt),         1, f) == 1;
+            ok = ok && fread(&n_dft,         sizeof(n_dft),         1, f) == 1;
 
             // sanity: refuse absurd blob sizes (16 GiB per blob)
             ok = ok && n_tgt <= (1ull << 34) && n_dft <= (1ull << 34);
 
             if (ok) {
-                cur.data_tgt.resize(n_tgt);
-                cur.data_dft.resize(n_dft);
-                ok = ok && (n_tgt == 0 || fread(cur.data_tgt.data(), 1, n_tgt, f) == n_tgt);
-                ok = ok && (n_dft == 0 || fread(cur.data_dft.data(), 1, n_dft, f) == n_dft);
+                cur->data_tgt.resize(n_tgt);
+                cur->data_dft.resize(n_dft);
+                ok = ok && (n_tgt == 0 || fread(cur->data_tgt.data(), 1, n_tgt, f) == n_tgt);
+                ok = ok && (n_dft == 0 || fread(cur->data_dft.data(), 1, n_dft, f) == n_dft);
+            }
+            if (ok) {
+                loaded.push_back(std::move(cur));
             }
         }
 
@@ -3798,7 +3801,7 @@ private:
                     // data"). if no sidecar exists (state saved by an older build), fall back
                     // to synthesizing a tip checkpoint from the just-restored state, which at
                     // least covers exact continuations.
-                    if (params_base.n_ctx_checkpoints > 0 && token_count > 0) {
+                    if (params_base.n_ctx_checkpoints > 0 && !slot->prompt.tokens.empty()) {
                         if (checkpoints_load_sidecar(slot->prompt.checkpoints, filepath + ".ckpt")) {
                             SLT_INF(*slot, "restored %zu context checkpoints from sidecar\n", slot->prompt.checkpoints.size());
                         } else {
@@ -4157,7 +4160,7 @@ private:
         // First post-restore batch chunk is now decoded; lift generation isolation for remaining chunks.
         if (batch.size() > 0 && off_next == batch.size()) {
             for (auto & slot : slots) {
-                if (slot.prompt_checkpoint_restored && slot.n_prompt_tokens_processed > 0) {
+                if (slot.prompt_checkpoint_restored && slot.stats.n_prompt_processed > 0) {
                     slot.prompt_checkpoint_restored = false;
                 }
             }
@@ -5166,7 +5169,7 @@ private:
                     // - if a checkpoint was just restored in SLOT_STATE_STARTED, re-saving before decode is redundant;
                     // - if seq_rm (from post_decode or SLOT_STATE_STARTED) queued a deferred --gdn-replay rollback,
                     //   r_l / s_l on GPU are only rolled back during the first llama_decode() call.
-                    do_checkpoint = do_checkpoint && (n_tokens_start > (size_t) slot.n_prompt_tokens_cache);
+                    do_checkpoint = do_checkpoint && (n_tokens_start > (size_t) slot.stats.n_prompt_cached);
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (

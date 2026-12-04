@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -1096,13 +1097,6 @@ protected:
         batch        = common_batch(ctx_dft);
         batch_inject = common_batch(ctx_dft);
 
-        // embd batches on an M-RoPE draft need 4 position rows per token
-        is_mrope = llama_model_rope_type(model_dft) == LLAMA_ROPE_TYPE_MROPE;
-        if (is_mrope) {
-            free(batch_inject.pos);
-            batch_inject.pos = (llama_pos *) malloc(sizeof(llama_pos) * 4 * llama_n_batch(ctx_dft));
-        }
-
         smpls.resize(n_seq);
         for (auto & s : smpls) {
             common_params_sampling sparams;
@@ -1997,6 +1991,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
+    bool adaptive = false;
+    std::vector<int> n_cap;
+    std::vector<int> n_last;
+    std::vector<common_speculative_adaptive> adaptive_ctrl;
+
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2004,7 +2003,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
-    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool adaptive = false)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
     {
@@ -2021,6 +2020,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // n_cap/n_last are written by the shared draft loop in both modes
         n_cap.assign(n_seq, 0);
         n_last.assign(n_seq, 0);
+        if (adaptive) {
+            adaptive_ctrl.resize(n_seq);
+        }
 
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
@@ -2191,19 +2193,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        common_batch_clear(batch);
+        batch.clear();
         for (size_t k = 0; k < defer.tok.size(); ++k) {
-            common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
-            std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
+            const int32_t idx = batch.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
+            batch.set_embd(idx, { defer.embd.data() + k * (size_t) n_embd, 1, (size_t) n_embd });
         }
+
+        const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         defer.tok.clear();
         defer.pos.clear();
         defer.seq.clear();
         defer.embd.clear();
-
-        const int32_t rc = llama_decode(ctx_dft, batch);
         if (rc != 0) {
-            SPC_ERR("llama_decode(ctx_dft) deferred flush failed rc=%d\n", (int) rc);
+            SPC_ERR("llama_process(ctx_dft) deferred flush failed rc=%d\n", (int) rc);
             return false;
         }
         return true;
@@ -3568,7 +3570,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first

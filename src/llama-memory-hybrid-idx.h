@@ -185,7 +185,6 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
-    const llama_kv_cache_context * get_idx() const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
@@ -213,7 +212,6 @@ private:
 
     // null unless the model has an indexer
     const llama_memory_context_ptr ctx_idx;
-    const llama_memory_context_ptr ctx_idx;
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
@@ -235,5 +233,4 @@ private:
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
-};
 };

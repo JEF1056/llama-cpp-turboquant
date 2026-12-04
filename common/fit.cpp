@@ -534,7 +534,7 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level) {
-    common_fit_logger_guard logger_guard(log_level);
+    common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_parent_copy = *mparams_parent;
     mparams_parent_copy.no_alloc  = true;
@@ -550,8 +550,9 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
         throw std::runtime_error("failed to create parent llama_context");
     }
 
+    uint32_t hp_ngl_skip = 0;
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            path_model, mparams, cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert,
+            {path_model}, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert,
             log_level, nullptr, ctx_parent.get());
 
     common_device_memory_data_vec ret(impl.size());
@@ -1063,11 +1064,12 @@ static void common_params_fit_impl(
 
         std::vector<ggml_backend_dev_t> candidate_devs;
         uint32_t candidate_ngl = 0;
+        uint32_t candidate_ngl_skip = 0;
         uint32_t candidate_nct = 0;
         uint32_t candidate_nex = 0;
         candidate_memory = common_get_device_memory_data_impl(
-                path_model, &candidate, cparams, candidate_devs,
-                candidate_ngl, candidate_nct, candidate_nex, log_level);
+                paths_model, &candidate, cparams, candidate_devs,
+                candidate_ngl, candidate_ngl_skip, candidate_nct, candidate_nex, log_level);
         if (candidate_devs != devs || candidate_memory.size() != nd + 1) {
             return false;
         }
@@ -1462,7 +1464,7 @@ static void common_params_fit_impl(
                     pattern_strings.clear();
                     int n_overrides = 0;
                     for (int i = 0; i < mid && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(llm_ffn_exps_block_regex(order[i]));
+                        pattern_strings.push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
                         candidate_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
                     candidate_overrides[n_overrides] = {nullptr, nullptr};
@@ -1471,10 +1473,10 @@ static void common_params_fit_impl(
 
                     // Evaluate memory and cache for this candidate
                     std::vector<ggml_backend_dev_t> candidate_devs;
-                    uint32_t c_ngl = 0, c_nct = 0, c_nex = 0;
+                    uint32_t c_ngl = 0, c_ngl_skip = 0, c_nct = 0, c_nex = 0;
                     dmds_t candidate_memory = common_get_device_memory_data_impl(
-                            path_model, &candidate, cparams, candidate_devs,
-                            c_ngl, c_nct, c_nex, log_level);
+                            paths_model, &candidate, cparams, candidate_devs,
+                            c_ngl, c_ngl_skip, c_nct, c_nex, log_level);
 
                     bool candidate_valid = (candidate_devs == devs && candidate_memory.size() == nd + 1);
                     if (candidate_valid) {
@@ -1521,7 +1523,7 @@ static void common_params_fit_impl(
                     pattern_strings.clear();
                     int n_overrides = 0;
                     for (int i = 0; i < best_n_evict && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(llm_ffn_exps_block_regex(order[i]));
+                        pattern_strings.push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
                         tensor_buft_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
                     tensor_buft_overrides[n_overrides] = {nullptr, nullptr};

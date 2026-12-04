@@ -639,7 +639,7 @@ llama_context::llama_context(
         // would leave it with no cache ever attached, and kv_stream_switch_phase
         // would then fail closed with a confusing "requires a memory type with
         // a streamable KV cache" error on every no_alloc measurement pass.
-        if (stream_validation.enabled && !hparams.no_alloc) {
+        if (stream_validation.enabled && !model.no_alloc()) {
             using page_bytes_fn_t = bool (*)(ggml_type, ggml_type, uint32_t, uint32_t, uint32_t, uint32_t, size_t *);
             using arena_new_fn_t  = void * (*) (ggml_backend_dev_t, size_t);
             using arena_free_fn_t = void (*)(void *);
@@ -1228,7 +1228,9 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
 
     // Releasing the scheduler returns the only borrowed compute lease.
     sched.reset();
-    gf_res_prev->reset();
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
 
     const size_t   old_kv_bytes       = arena.current_kv_bytes;
     const size_t   old_compute_offset = arena.current_compute_offset;
@@ -1665,7 +1667,6 @@ void llama_context::sched_reserve() {
                 val(n_splits_pp, n_splits_tg).c_str(),
                 val(n_inputs_pp, n_inputs_tg).c_str(),
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
-    }
     }
 
     const int64_t t_end_us = ggml_time_us();

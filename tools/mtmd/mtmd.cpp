@@ -1169,12 +1169,6 @@ struct mtmd_context {
                     vid_end = img_end;
                     image_preproc = std::make_unique<mtmd_image_preprocessor_lfm3vl>(models.v.get());
                 } break;
-            case PROJECTOR_TYPE_MUSE_GLIMMER:
-                {
-                    img_beg = "<|image_start|>";
-                    img_end = "<|image_end|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(ctx_v);
-                } break;
             case PROJECTOR_TYPE_YOUTUVL:
                 {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>

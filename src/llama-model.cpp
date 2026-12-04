@@ -3714,6 +3714,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 nullptr,
                                 nullptr,
                                 "",
+                                false,
                                 params.kv_stream_stage_bytes,
                                 params.kv_stream_phase_arena,
                                 params.kv_stream_maximum_pool_bytes);
