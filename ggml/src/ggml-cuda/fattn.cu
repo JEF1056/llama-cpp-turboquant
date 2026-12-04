@@ -2651,6 +2651,36 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 #endif // !defined(GGML_USE_MUSA)
 }
 
+// The two helpers below mirror switch_ncols1's inline predicates verbatim so get_alloc_size can predict the routing (a mismatch
+// sizes the f16 scratch region wrong for fused-eligible quantized-KV ops; the GGML_CUDA_FATTN_MMA_FUSED=2 pin in case() aborts
+// on it). Keep these in sync with switch_ncols1.
+// Note that case checks the sparse predicate again at its own ncols1 (wide sparse variants compile at ncols1 > 1): callers of
+// the fused gate must mirror that check too, see ggml_cuda_fattn_mma_f16_fused_q_applies_dkq.
+// Predicts whether switch_ncols1 routes to the sparse kernel at ncols1=1. Must be called with the same may_use_sparse guard as switch_ncols1:
+template <int DKQ, int DV, int ncols2>
+static bool ggml_cuda_fattn_ext_mma_f16_use_sparse_full_tile(const int cc, const ggml_tensor * dst) {
+    // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
+    constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
+    const ggml_tensor * Q = dst->src[0];
+    return !(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2);
+}
+// Dense (non-sparse) ncols1 selection made from the same predicates as switch_ncols1:
+template <int DKQ>
+static int ggml_cuda_fattn_ext_mma_f16_get_ncols1(const int cc, const int ne11, const int ncols2) {
+    // for ncols2 > 8/16 the 8/ncols2, 16/ncols2 terms round to 0 and ne11 >= 1, i.e. those branches are skipped like in switch_ncols1
+    if (ncols2 <= 8 && turing_mma_available(cc) && ne11 <= 8/ncols2) {
+        return 8/ncols2;
+    }
+    if (ncols2 <= 16 && ne11 <= 16/ncols2) {
+        return 16/ncols2;
+    }
+    if (ne11 <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
+            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+        return 32/ncols2;
+    }
+    return 64/ncols2;
+}
+
 template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -3306,6 +3336,9 @@ static bool ggml_cuda_fattn_turbo56_pair_supported(ggml_type k, ggml_type v) {
 #endif // GGML_CUDA_FA_ALL_QUANTS
 }
 
+// Defined below with the fused dispatch mirror; consulted by the quantized decode route.
+static bool ggml_cuda_fattn_mma_f16_fused_q_applies(const int cc, const ggml_tensor * dst);
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -3467,6 +3500,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        // The fused path reads and dequantizes each KV row once per KV head, the vec kernel repeats it per query
+        // head. Route to it whenever an instance exists, the same rule as the quantized decode route below.
+        if (ggml_cuda_fattn_mma_f16_fused_q_applies(cc, dst)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
@@ -3533,11 +3571,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
-                    if (Q->ne[1] <= 2) {
+                    if (Q->ne[1] <= 2 && !ggml_cuda_fattn_mma_f16_fused_q_applies(cc, dst)) {
                         return BEST_FATTN_KERNEL_VEC;
                     }
                 } else {
-                    if (Q->ne[1] == 1) {
+                    if (Q->ne[1] == 1 && !ggml_cuda_fattn_mma_f16_fused_q_applies(cc, dst)) {
                         return BEST_FATTN_KERNEL_VEC;
                     }
                 }
@@ -3635,6 +3673,54 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// Per-DKQ half of ggml_cuda_fattn_mma_f16_fused_q_applies, templated so the 128/256/512 routes stay one mirror of the dispatch.
+template <int DKQ>
+static bool ggml_cuda_fattn_mma_f16_fused_q_applies_dkq(
+        const int cc, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * dst,
+        const int ncols2, const bool use_logit_softcap) {
+    const int ncols1  = ggml_cuda_fattn_ext_mma_f16_get_ncols1<DKQ>(cc, Q->ne[1], ncols2);
+    const int nstages = ggml_cuda_fattn_mma_get_nstages(DKQ, DKQ, ncols1, ncols2, cc);
+    bool use_sparse = false;
+    if constexpr (DKQ != 128) { // may_use_sparse has no 128 entries
+        // Predict the sparse kernel exactly like the dispatch (the ncols1=1 pre-check, or the case's own runtime check at its
+        // compiled ncols1); the sparse kernel has its own fused gather path, so the flag feeds the gate below, not a
+        // disqualification. Sparse instances exist only at ncols2 = 8, so the non-gqa-opt-8 passes are dense by definition.
+        if (ncols2 == 8) {
+            use_sparse = ggml_cuda_fattn_ext_mma_f16_use_sparse_full_tile<DKQ, DKQ, 8>(cc, dst) ||
+                (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DKQ, ncols1, 8) &&
+                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, 8));
+        }
+    }
+    return ggml_cuda_fattn_mma_f16_fused_q_supported(K, V, DKQ, DKQ, ncols2, nstages, use_sparse, use_logit_softcap);
+}
+// Predicts whether ggml_cuda_flash_attn_ext_mma_f16_case will use the fused quantized dequant path,
+// via the same selection helpers as the dispatch chain. Must agree with that function or the f16 scratch region will be sized wrong.
+static bool ggml_cuda_fattn_mma_f16_fused_q_applies(const int cc, const ggml_tensor * dst) {
+    if (ggml_cuda_fattn_mma_f16_fused_q_switch() == 0) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if ((Q->ne[0] != 128 && Q->ne[0] != 256 && Q->ne[0] != 512) || V->ne[0] != Q->ne[0]) {
+        return false;
+    }
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    // The gqa-opt predicate and the ncols2 choice come from the dispatch's own helper (#32626), equal by construction.
+    const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    if (ncols2 == 1) {
+        return false; // general route: no fused instance there (its nstages is 0 anyway)
+    }
+    // The fused route lives in the multi-stage pass at 128/256 and in the single-stage pass (chunk-granular staging) at 512;
+    // the sparse kernels fuse at 256/512 (see fused_q_supported).
+    switch (Q->ne[0]) {
+        case 128: return ggml_cuda_fattn_mma_f16_fused_q_applies_dkq<128>(cc, Q, K, V, dst, ncols2, logit_softcap != 0.0f);
+        case 256: return ggml_cuda_fattn_mma_f16_fused_q_applies_dkq<256>(cc, Q, K, V, dst, ncols2, logit_softcap != 0.0f);
+        default:  return ggml_cuda_fattn_mma_f16_fused_q_applies_dkq<512>(cc, Q, K, V, dst, ncols2, logit_softcap != 0.0f); // 512, guaranteed by the head-size check above
+    }
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_UNUSED(device);
@@ -3663,8 +3749,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             const bool turbo_in_smem = (Q->ne[0] == 256 && V->ne[0] == 256 && logit_softcap == 0.0f &&
                 ((K->type == GGML_TYPE_TURBO4_0 && (V->type == GGML_TYPE_TURBO2_0 || V->type == GGML_TYPE_TURBO4_0)) ||
                  (K->type == GGML_TYPE_TURBO2_0 && V->type == GGML_TYPE_TURBO2_0)));
-            need_f16_K = !turbo_in_smem;
-            need_f16_V = !turbo_in_smem;
+            const int cc = ggml_cuda_info().devices[device].cc;
+            const bool fused_q = ggml_cuda_fattn_mma_f16_fused_q_applies(cc, dst);
+            need_f16_K = !turbo_in_smem && !fused_q;
+            need_f16_V = !turbo_in_smem && !fused_q;
             break;
         }
         case BEST_FATTN_KERNEL_VEC: {
