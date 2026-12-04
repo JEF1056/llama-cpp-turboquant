@@ -3486,6 +3486,25 @@ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() con
     return (llm_graph_input_attn_no_cache *) res->add_input(std::move(inp));
 }
 
+static void build_attn_scale_kv_inputs(
+        ggml_context * ctx,
+        const llama_kv_cache_context * mctx,
+        ggml_tensor * & k,
+        ggml_tensor * & v,
+        int32_t il) {
+    if (k) {
+        if (ggml_tensor * scale = mctx->get_k_scale(il)) {
+            k = ggml_div(ctx, k, scale);
+        }
+    }
+
+    if (v) {
+        if (ggml_tensor * scale = mctx->get_v_scale(il)) {
+            v = ggml_div(ctx, v, scale);
+        }
+    }
+}
+
 void llm_graph_context::build_attn_kv_store(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * k_cur,
@@ -3605,25 +3624,6 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
-}
-
-static void build_attn_scale_kv_inputs(
-        ggml_context * ctx,
-        const llama_kv_cache_context * mctx,
-        ggml_tensor * & k,
-        ggml_tensor * & v,
-        int32_t il) {
-    if (k) {
-        if (ggml_tensor * scale = mctx->get_k_scale(il)) {
-            k = ggml_div(ctx, k, scale);
-        }
-    }
-
-    if (v) {
-        if (ggml_tensor * scale = mctx->get_v_scale(il)) {
-            v = ggml_div(ctx, v, scale);
-        }
-    }
 }
 
 ggml_tensor * llm_graph_context::build_attn(
