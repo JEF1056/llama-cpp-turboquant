@@ -2106,6 +2106,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        if (!is_mem_shared && batch.n_tokens > 0) {
+            std::vector<llama_pos> seq_pos_min(n_seq, -1);
+            for (int k = 0; k < batch.n_tokens; ++k) {
+                const llama_seq_id s = batch.seq_id[k][0];
+                if (s >= 0 && s < (llama_seq_id) n_seq) {
+                    seq_pos_min[s] = (seq_pos_min[s] < 0) ? batch.pos[k] : std::min(seq_pos_min[s], batch.pos[k]);
+                }
+            }
+            auto * mem_dft = llama_get_memory(ctx_dft);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (seq_pos_min[s] < 0) {
+                    continue;
+                }
+                const llama_pos pos_max_pre = llama_memory_seq_pos_max(mem_dft, s);
+                if (pos_max_pre >= seq_pos_min[s]) {
+                    SPC_DBG("stale draft KV for seq %d before multi-seq draft: pos_max %d >= batch start %d, trimming\n",
+                            (int) s, (int) pos_max_pre, (int) seq_pos_min[s]);
+                    if (!llama_memory_seq_rm(mem_dft, s, seq_pos_min[s], -1)) {
+                        SPC_ERR("failed to trim draft memory for sequence %d before multi-seq draft\n", (int) s);
+                        return;
+                    }
+                }
+            }
+        }
+
         int i = 0;
 
         while (n_drafting > 0) {
