@@ -206,12 +206,65 @@ static void test_floor(void) {
     assert(ctrl.n_cur == 2);
 }
 
+static void test_floor_zero_cooldown_and_probe(void) {
+    common_speculative_adaptive ctrl;
+
+    // floor 0 starts at depth 0, skips 4 rounds, then probes depth 1
+    ctrl.reset(4, 0);
+    assert(ctrl.n_cur == 0);
+    for (int i = 0; i < 4; ++i) {
+        assert(ctrl.next_depth(4, 0) == 0);
+    }
+    assert(ctrl.next_depth(4, 0) == 1);
+
+    // probe miss doubles cooldown 4 -> 8 -> 16 (capped)
+    ctrl.update(1, 0, 4, 0);
+    assert(ctrl.n_cur == 0);
+    assert(ctrl.probe_cooldown == 8);
+    for (int i = 0; i < 8; ++i) {
+        assert(ctrl.next_depth(4, 0) == 0);
+    }
+    assert(ctrl.next_depth(4, 0) == 1);
+
+    ctrl.update(1, 0, 4, 0);
+    assert(ctrl.probe_cooldown == 16);
+    for (int i = 0; i < 16; ++i) {
+        assert(ctrl.next_depth(4, 0) == 0);
+    }
+    assert(ctrl.next_depth(4, 0) == 1);
+
+    // another miss caps cooldown at 16
+    ctrl.update(1, 0, 4, 0);
+    assert(ctrl.probe_cooldown == 16);
+
+    // probe accept resumes at depth 1 and resets cooldown to 4, then climbs 1 -> 2
+    ctrl.update(1, 1, 4, 0);
+    assert(ctrl.n_cur == 1);
+    assert(ctrl.probe_cooldown == 4);
+    assert(ctrl.next_depth(4, 0) == 1);
+    ctrl.update(1, 1, 4, 0);
+    ctrl.update(1, 1, 4, 0);
+    assert(ctrl.n_cur == 2);
+
+    // drops from 2 -> 1 -> 0 after sustained misses
+    for (int i = 0; i < 10; ++i) {
+        ctrl.update(2, 0, 4, 0);
+    }
+    assert(ctrl.n_cur == 1);
+    for (int i = 0; i < 20; ++i) {
+        ctrl.update(1, 0, 4, 0);
+    }
+    assert(ctrl.n_cur == 0);
+    assert(ctrl.probe_cooldown == 4);
+}
+
 int main(void) {
     test_reset();
     test_climb();
     test_drop();
     test_full_accept_resets_pressure();
     test_floor();
+    test_floor_zero_cooldown_and_probe();
 
     printf("test-speculative-adaptive: all tests OK\n\n");
 
