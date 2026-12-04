@@ -248,3 +248,9 @@ LLAMA_API bool llama_spec_verify_arm(struct llama_context * ctx, llama_seq_id se
 
 // after that decode, before the next: out = [draws taken, n_emit tokens] (n_out >= n_draft + 2), returns n_emit (the step's rows are not copied), or 0 if the backend did not verify the step
 LLAMA_API int32_t llama_spec_verify_result(struct llama_context * ctx, llama_seq_id seq_id, int32_t * out, int32_t n_out);
+
+struct llama_sampling_outputs;
+
+// Borrowed sampling outputs from the last successful encode/decode. Do not use after the context outputs change or the context is freed.
+// Wait for the current batch and prepare its sampling outputs once. Does not copy output tensors.
+LLAMA_API const llama_sampling_outputs * llama_get_sampling_outputs(llama_context * ctx);

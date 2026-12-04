@@ -67,6 +67,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+struct llama_sampling_outputs;
+// Sample from an acquired batch view without synchronizing again.
+llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const llama_sampling_outputs * outputs, int idx, bool grammar_first = false);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match
@@ -84,15 +88,20 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 // returns at least 1 token, up to idxs.size()
 //
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
+std::vector<llama_token> common_sampler_sample_and_accept_n(common_sampler * gsmpl, const llama_sampling_outputs * outputs, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(common_sampler * gsmpl, const llama_sampling_outputs * outputs, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
 // ask the backend to verify the next draft in the decode (by rejection sampling if draft_q is set), false if it cannot; the next common_sampler_sample_and_accept_n or common_sampler_sample_and_accept_n_rejection call returns its result, or verifies on the host a step the backend did not
 bool common_sampler_verify_arm(struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> * draft_q);
+
+// return backend-verified draft tokens if available, else false
+bool common_sampler_verify_result(struct common_sampler * gsmpl, struct llama_context * ctx, size_t n_draft, std::vector<llama_token> & result);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
