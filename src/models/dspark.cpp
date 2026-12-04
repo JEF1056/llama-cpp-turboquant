@@ -462,7 +462,11 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     // the Inkling2 rnn head state arrives as the state embedding of the block tokens
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * rnn_state  = nullptr;
-    if (hparams.dspark_f_rnn && ubatch.embd_state) {
+    const bool use_markov_rnn = hparams.dspark_f_rnn && ubatch.embd_state &&
+        ubatch.n_seqs_unq > 0 && n_outputs == n_tokens &&
+        n_tokens % ubatch.n_seqs_unq == 0 &&
+        n_tokens / ubatch.n_seqs_unq <= hparams.dflash_block_size;
+    if (use_markov_rnn) {
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp_tokens);
         res->t_inp_tokens = inp_tokens;
