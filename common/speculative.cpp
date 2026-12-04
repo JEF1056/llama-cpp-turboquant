@@ -21,6 +21,7 @@
 #include <map>
 #include <random>
 #include <cinttypes>
+#include <climits>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -2522,6 +2523,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        std::vector<int> raw_cap(n_seq, 0);
+        int sum_raw_cap = 0;
+        int n_active    = 0;
+        int min_dp_max  = INT_MAX;
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            int cap_i = adaptive ? adaptive_ctrl[seq_id].next_depth(params.n_max, params.n_min_adaptive) : params.n_max;
+            if (dp.n_max > 0 && dp.n_max < cap_i) {
+                cap_i = dp.n_max;
+            }
+            raw_cap[seq_id] = cap_i;
+            sum_raw_cap += cap_i;
+            n_active++;
+            if (dp.n_max > 0 && dp.n_max < min_dp_max) {
+                min_dp_max = dp.n_max;
+            }
+        }
+
+        // Keep concurrent adaptive slots at a uniform draft length so split_equal
+        // verifies all slots in one ubatch + CUDA graph instead of splitting per slot.
+        int batch_cap = 0;
+        if (adaptive && n_active > 1) {
+            batch_cap = (sum_raw_cap + n_active / 2) / n_active;
+            if (min_dp_max != INT_MAX && min_dp_max < batch_cap) {
+                batch_cap = min_dp_max;
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -2529,12 +2563,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            // effective draft cap for this step: adaptive depth (or the user n_max),
-            // then clamped by the per-call context bound from the server
-            n_cap[seq_id] = adaptive ? adaptive_ctrl[seq_id].next_depth(params.n_max, params.n_min_adaptive) : params.n_max;
-            if (dp.n_max > 0 && dp.n_max < n_cap[seq_id]) {
-                n_cap[seq_id] = dp.n_max;
-            }
+            // effective draft cap for this step: synchronized adaptive depth when >1 slot is
+            // drafting, otherwise this slot's adaptive depth (or the user n_max), clamped by dp.n_max
+            n_cap[seq_id] = (adaptive && n_active > 1) ? batch_cap : raw_cap[seq_id];
             if (n_cap[seq_id] <= 0) {
                 n_last[seq_id] = 0;
                 continue;

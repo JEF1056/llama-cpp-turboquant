@@ -209,9 +209,15 @@ static void test_floor(void) {
 static void test_floor_zero_cooldown_and_probe(void) {
     common_speculative_adaptive ctrl;
 
-    // floor 0 starts at depth 0, skips 4 rounds, then probes depth 1
+    // floor 0 starts at depth 1, drops to 0 after sustained misses, skips 4 rounds, then probes depth 1
     ctrl.reset(4, 0);
+    assert(ctrl.n_cur == 1);
+    assert(ctrl.next_depth(4, 0) == 1);
+    for (int i = 0; i < 20; ++i) {
+        ctrl.update(1, 0, 4, 0);
+    }
     assert(ctrl.n_cur == 0);
+    assert(ctrl.probe_cooldown == 4);
     for (int i = 0; i < 4; ++i) {
         assert(ctrl.next_depth(4, 0) == 0);
     }

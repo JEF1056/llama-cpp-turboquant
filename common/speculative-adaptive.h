@@ -20,7 +20,7 @@
 // a little longer. At a floor >= 1 no pressure accumulates at all. When floor is
 // 0 and depth drops to 0, drafting pauses with an exponential cooldown (4 -> 8 -> 16
 // rounds) before probing at depth 1 so drafting resumes when predictability returns.
-// The depth starts at min(max(0, --spec-draft-n-min-adaptive), n_max) and stays in
+// The depth starts at min(max(1, --spec-draft-n-min-adaptive), n_max) and stays in
 // [floor, n_max]; --spec-draft-n-max bounds the upper end of the adaptive range.
 struct common_speculative_adaptive {
     int n_cur          = 0; // current adaptive draft depth N (0 means paused when floor == 0)
@@ -49,13 +49,13 @@ struct common_speculative_adaptive {
         return std::max(depth * 5, 20);
     }
 
-    // reset to the floor max(0, n_min_adaptive), bounded by the ceiling n_max;
-    // the controller climbs from there once acceptance feedback arrives
+    // reset to max(1, n_min_adaptive), bounded by the ceiling n_max;
+    // when floor == 0, fresh requests start at depth 1 and only pause after misses
     void reset(int n_max, int n_min_adaptive) {
         const int cap   = std::max(1, n_max);
         const int floor = std::max(0, n_min_adaptive);
 
-        n_cur          = std::min(floor, cap);
+        n_cur          = std::min(std::max(1, floor), cap);
         n_climb        = 0;
         n_drop         = 0;
         n_skip         = 0;
