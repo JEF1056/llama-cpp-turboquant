@@ -3533,7 +3533,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
                            t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
                 };
-                if (is_turbo_kv(K->type) || is_turbo_kv(V->type)) {
+                if ((is_turbo_kv(K->type) || is_turbo_kv(V->type)) && Q->ne[1] == 1) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
