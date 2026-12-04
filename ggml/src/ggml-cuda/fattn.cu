@@ -3435,7 +3435,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
-    // the tile and vec kernels implement the indexed bias, the mma kernel does not
+    // the tile, vec and mma kernels implement the indexed bias
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -3446,7 +3446,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        return BEST_FATTN_KERNEL_TILE;
+        // the mma kernel implements the indexed bias: on NVIDIA Volta/Turing fall through
+        // to the general tile/mma choice, other architectures keep the tile kernel
+        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !(volta_mma_available(cc) || turing_mma_available(cc))) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
     }
 
     if (mask && mask->ne[2] != 1) {
@@ -3707,7 +3711,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ((K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0) && V->type == GGML_TYPE_TURBO4_0 && Q->ne[0] == 256) ||
             (K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO5_0 && Q->ne[0] == 256);
         if (ggml_cuda_turbo_mma_fused() && turbo_matched
-                && Q->ne[1] <= 4 && V->ne[0] == Q->ne[0] && turing_mma_available(cc)) {
+                && Q->ne[1] <= 4 && V->ne[0] == Q->ne[0] && turing_mma_available(cc)
+                && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
             if (V->type == GGML_TYPE_TURBO3_0 && (K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0)) {
                 if (Q->ne[0] == 128) {
                     if (K->type == GGML_TYPE_TURBO6_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0>(ctx, dst); return; }
