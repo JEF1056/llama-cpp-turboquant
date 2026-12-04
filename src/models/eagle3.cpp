@@ -49,16 +49,8 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
     }
 }
 
-std::unique_ptr<llm_graph_context> llama_model_eagle3::build_arch_graph(const llm_graph_params & params) const {
-    if (params.gtype == LLM_GRAPH_TYPE_ENCODER) {
-        return std::make_unique<llm_build_eagle3_encode>(*this, params);
-    } else {
-        return std::make_unique<llm_build_eagle3_decode>(*this, params);
-    }
-}
-
-
-ggml_tensor * llm_build_eagle3_encode::build_inp_embd() const {
+template <>
+ggml_tensor * llama_model_eagle3::graph<true>::build_inp_embd_enc() const {
     const int64_t n_embd_target_features = 3 * hparams.eagle3_target_hidden_size;
     ggml_tensor * cur = nullptr;
 
@@ -79,10 +71,11 @@ ggml_tensor * llm_build_eagle3_encode::build_inp_embd() const {
 // EAGLE3 Encoder: processes target model features through feature fusion layer
 // Input: target_features e.g. [12288, n_tokens] from target model layers low, middle, high
 // Output: g_embeddings e.g. [4096, n_tokens] stored in context
-llm_build_eagle3_encode::llm_build_eagle3_encode(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+template <>
+llama_model_eagle3::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = nullptr;
 
-    cur = build_inp_embd();
+    cur = build_inp_embd_enc();
 
     // Feature fusion layer
     cur = build_lora_mm(model.fc, cur);
@@ -97,7 +90,8 @@ llm_build_eagle3_encode::llm_build_eagle3_encode(const llama_model & model, cons
 // EAGLE3 Decoder: processes draft tokens using g_embeddings from encoder
 // Input: draft tokens + g_embeddings from encoder
 // Output: draft logits
-llm_build_eagle3_decode::llm_build_eagle3_decode(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+template <>
+llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -169,26 +163,15 @@ llm_build_eagle3_decode::llm_build_eagle3_decode(const llama_model & model, cons
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-        // rope freq factors, returns nullptr if not available
-        ggml_tensor * rope_factors = model.get_rope_factors(cparams, il);
-
         // RoPE
-        Qcur = ggml_rope_ext(
-                ctx0, Qcur, inp_pos, rope_factors,
-                n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow
-                );
-        Kcur = ggml_rope_ext(
-                ctx0, Kcur, inp_pos, rope_factors,
-                n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow
-                );
+        Qcur = build_rope(Qcur, inp_pos, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
 
         cb(Qcur, "Qcur_rope", il);
         cb(Kcur, "Kcur_rope", il);
 
         cur = build_attn(inp_attn,
-                model.layers[il].wo, nullptr, nullptr,
+                model.layers[il].wo, NULL,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
 
         if (inp_out_ids) {
@@ -206,9 +189,9 @@ llm_build_eagle3_decode::llm_build_eagle3_decode(const llama_model & model, cons
         cb(cur, "post_attn_norm", il);
 
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, NULL,
-                model.layers[il].ffn_gate, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up,   NULL,
+                model.layers[il].ffn_gate, NULL,
+                model.layers[il].ffn_down, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -236,6 +219,16 @@ llm_build_eagle3_decode::llm_build_eagle3_decode(const llama_model & model, cons
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+}
 
-    ggml_build_forward_expand(gf, cur);
+std::unique_ptr<llm_graph_context> llama_model_eagle3::build_arch_graph(const llm_graph_params & params) const {
+    switch (params.gtype) {
+        case LLM_GRAPH_TYPE_ENCODER:
+            return std::make_unique<graph<true>>(params);
+        case LLM_GRAPH_TYPE_DEFAULT:
+        case LLM_GRAPH_TYPE_DECODER:
+            return std::make_unique<graph<false>>(params);
+        default:
+            GGML_ABORT("invalid graph type");
+    };
 }
