@@ -293,7 +293,8 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    // sched: the scheduler the graph is allocated in, nullptr for the main one
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -302,15 +303,18 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    struct gf_res_arena;
+
+    gf_res_arena & get_gf_res_prev(uint32_t n_tokens);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -466,6 +470,7 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    llama_context * ctx_compute = nullptr; // the context whose compute buffers sched shares, nullptr if not shared
 
     sched_params sched_params_cur;
 
@@ -515,10 +520,29 @@ private:
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Small batches also get one arena per token count, so speculative verify batches of varying
+    // size keep their own CUDA graphs instead of re-capturing one graph at every size change.
+    // With LLAMA_SCHED_PER_SIZE=1 a small batch arena also gets its own scheduler, which shares the compute buffers
+    // of the main one, so alternating batch sizes keep their graphs allocated and reuse them instead of rebuilding
+    // and re-splitting them at every size change.
+    struct gf_res_arena {
+        uint32_t               key;
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;             // nullptr: the main scheduler
+        bool                   allocated = false; // res is allocated in sched
+    };
+    std::vector<gf_res_arena> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
+    // the graph allocated in the main scheduler
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    bool sched_per_size = false;
+
+    uint32_t gf_res_key(uint32_t n_tokens) const;
+
+    // forget which graphs are allocated, after the graph results were reset
+    void gf_res_invalidate();
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

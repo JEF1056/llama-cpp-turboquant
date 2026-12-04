@@ -1054,6 +1054,9 @@ public:
 
     void set_params(const llm_graph_params & params);
 
+    // the scheduler the graph was built for
+    ggml_backend_sched_t get_sched() const { return params.sched; }
+
 
 
     // important graph nodes
