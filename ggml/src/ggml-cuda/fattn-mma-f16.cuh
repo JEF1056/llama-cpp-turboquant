@@ -3031,6 +3031,40 @@ static fattn_kernel_t ggml_cuda_fattn_mma_f16_fused_kernel_pick(const int fused_
 #undef FATTN_MMA_FUSED_CASE
 #undef FATTN_MMA_FUSED_CASE_SC
 
+template <int DKQ, int DV, int ncols1, int ncols2, bool V_is_K_view, bool use_sparse_kernel>
+static fattn_kernel_t ggml_cuda_fattn_mma_f16_pick_turbo_kernel(
+        const int id, const ggml_tensor * K, const ggml_tensor * V, const size_t nbytes_shared_turbo) {
+#if defined(GGML_USE_HIP)
+    using fattn_kernel_ptr_t = const void*;
+#else
+    using fattn_kernel_ptr_t = fattn_kernel_t;
+#endif // defined(GGML_USE_HIP)
+    fattn_kernel_t fattn_kernel_turbo;
+    if (K->type == GGML_TYPE_TURBO2_0) {
+        fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, use_sparse_kernel, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, false>;
+        static bool shared_memory_limit_raised_t22[GGML_CUDA_MAX_DEVICES] = {false};
+        if (!shared_memory_limit_raised_t22[id]) {
+            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
+            shared_memory_limit_raised_t22[id] = true;
+        }
+    } else if (V->type == GGML_TYPE_TURBO2_0) {
+        fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, use_sparse_kernel, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0, false>;
+        static bool shared_memory_limit_raised_t42[GGML_CUDA_MAX_DEVICES] = {false};
+        if (!shared_memory_limit_raised_t42[id]) {
+            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
+            shared_memory_limit_raised_t42[id] = true;
+        }
+    } else {
+        fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, use_sparse_kernel, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, false>;
+        static bool shared_memory_limit_raised_t44[GGML_CUDA_MAX_DEVICES] = {false};
+        if (!shared_memory_limit_raised_t44[id]) {
+            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
+            shared_memory_limit_raised_t44[id] = true;
+        }
+    }
+    return fattn_kernel_turbo;
+}
+
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool output_partial = false>
 static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst,
@@ -3092,31 +3126,26 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(
             const size_t nbytes_shared_turbo = std::max(nbytes_shared_combine, Q_in_reg ?
                 std::max(nbytes_shared_Q,  nbytes_shared_KV_1stage + nbytes_shared_mask) :
                          nbytes_shared_Q + nbytes_shared_KV_1stage + nbytes_shared_mask);
+            bool use_sparse = false;
             fattn_kernel_t fattn_kernel_turbo;
-            if (K->type == GGML_TYPE_TURBO2_0) {
-                fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, false>;
-                static bool shared_memory_limit_raised_t22[GGML_CUDA_MAX_DEVICES] = {false};
-                if (!shared_memory_limit_raised_t22[id]) {
-                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
-                    shared_memory_limit_raised_t22[id] = true;
+#if !defined(GGML_USE_MUSA)
+            if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
+                if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
+                    use_sparse = true;
+                    fattn_kernel_turbo = ggml_cuda_fattn_mma_f16_pick_turbo_kernel<DKQ, DV, ncols1, ncols2, V_is_K_view, true>(
+                        id, K, V, nbytes_shared_turbo);
+                } else {
+                    fattn_kernel_turbo = ggml_cuda_fattn_mma_f16_pick_turbo_kernel<DKQ, DV, ncols1, ncols2, V_is_K_view, false>(
+                        id, K, V, nbytes_shared_turbo);
                 }
-            } else if (V->type == GGML_TYPE_TURBO2_0) {
-                fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0, false>;
-                static bool shared_memory_limit_raised_t42[GGML_CUDA_MAX_DEVICES] = {false};
-                if (!shared_memory_limit_raised_t42[id]) {
-                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
-                    shared_memory_limit_raised_t42[id] = true;
-                }
-            } else {
-                fattn_kernel_turbo = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, false>;
-                static bool shared_memory_limit_raised_t44[GGML_CUDA_MAX_DEVICES] = {false};
-                if (!shared_memory_limit_raised_t44[id]) {
-                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel_turbo), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_turbo));
-                    shared_memory_limit_raised_t44[id] = true;
-                }
+            } else
+#endif // !defined(GGML_USE_MUSA)
+            {
+                fattn_kernel_turbo = ggml_cuda_fattn_mma_f16_pick_turbo_kernel<DKQ, DV, ncols1, ncols2, V_is_K_view, false>(
+                    id, K, V, nbytes_shared_turbo);
             }
             launch_fattn<DV, ncols1, ncols2, char, char>
-                (ctx, dst, fattn_kernel_turbo, nwarps, nbytes_shared_turbo, nbatch_fa, false, false, true, false, warp_size_host, false,
+                (ctx, dst, fattn_kernel_turbo, nwarps, nbytes_shared_turbo, nbatch_fa, false, false, true, use_sparse, warp_size_host, false,
                  nullptr, nullptr);
             return;
         }
