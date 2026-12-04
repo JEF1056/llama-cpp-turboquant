@@ -82,6 +82,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
         hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
         hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+        ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
     }
     // Laguna drafters follow the target-architecture decoder contract; see the
     // decoder_laguna member for the behavioral differences.
@@ -359,13 +360,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
         return cur;
     }
 
+    const llama_rope_params rp = model.get_rope_params(cparams, il);
     return rope_type == GGML_ROPE_TYPE_MROPE
         ? ggml_rope_multi(ctx0, cur, pos, nullptr,
-                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow)
+                n_rot, sections, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow)
         : ggml_rope_ext(ctx0, cur, pos, model.layers[0].rope_freqs,
-                n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+                n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
 }
 
 // write one layer's injected K/V to its (sub-)cache
