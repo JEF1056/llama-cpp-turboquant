@@ -537,6 +537,10 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // checkpoint reused by a task - checkpoints are immutable, so its id_task still names the task that created it
+    const common_prompt_checkpoint * ckpt_reused = nullptr;
+    int ckpt_reused_task = -1;
+
     // Set once a context reports that it cannot serialize its KV cache, so the failure is
     // logged one time instead of on every request.
     mutable bool state_save_unsupported = false;
@@ -640,6 +644,9 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+
+        ckpt_reused      = nullptr;
+        ckpt_reused_task = -1;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -3161,15 +3168,28 @@ private:
         // Slot restore can synthesize a checkpoint without an active inference task.
         const int id_task = slot.task ? slot.task->id : -1;
 
+        // update_slots() erased checkpoints past the common prefix also, so one at the same position holds the same state - keep it
+        // instead of copying again, unless it came from a slot file (id_task == -1, may fail to load)
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            const auto & cur = *ckpt;
+            if (cur.id_task != -1 && cur.n_tokens == slot.prompt.n_tokens() - n_tokens_cur && cur.pos_min == pos_min && cur.pos_max == pos_max) {
+                SLT_TRC(slot, "reusing context checkpoint at n_tokens = %" PRId64 "\n", cur.n_tokens);
+                slot.ckpt_reused      = ckpt.get();
+                slot.ckpt_reused_task = id_task;
+                return;
+            }
+        }
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
-        // created by the current task
+        // created or reused by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
         int64_t last = -1;
         for (auto it = slot.prompt.checkpoints.begin();
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
             const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+            const bool is_cur = cur.id_task == id_task || (id_task != -1 && it->get() == slot.ckpt_reused && slot.ckpt_reused_task == id_task);
+            if (!is_cur && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
@@ -4594,6 +4614,10 @@ private:
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
 
+                        // number of cached tokens shared with the new prompt, before cache reuse shifts any chunk
+                        // or a checkpoint is restored
+                        int n_prefix = 0;
+
                         // empty prompt passed -> release the slot and send empty response
                         if (input_tokens.empty()) {
                             SLT_WRN(slot, "%s", "empty prompt - releasing slot\n");
@@ -4678,6 +4702,8 @@ private:
                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
                                 }
 
+                                n_prefix = n_past;
+
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 const bool can_cache_reuse =
@@ -4744,9 +4770,6 @@ private:
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
-                            // number of cached tokens shared with the new prompt, before any checkpoint is restored
-                            const int n_prefix = n_past;
-
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
@@ -4799,6 +4822,9 @@ private:
                                     SLT_WRN(slot, "%s\n", st0.str().c_str());
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
+
+                                // cache reuse may have shifted chunks over the tokens a checkpoint covers
+                                slot.prompt.checkpoints.remove_if([&](const auto & ckpt) { return ckpt->n_tokens > n_prefix; });
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
@@ -5522,12 +5548,18 @@ private:
 
             GGML_ASSERT(n_draft > 0);
 
+            // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // only a checkpoint restore reads the saved sampler
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5553,11 +5585,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
