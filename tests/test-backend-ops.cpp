@@ -17129,6 +17129,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // QSA kv_rows with TurboQuant KV cache (decode fattn-mma-turbo, prefill turbo_in_smem, unaligned kv & empty slice)
+    for (int64_t nb : {1, 2, 3, 8, 64}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512, nb, 4, GGML_TYPE_TURBO4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512, nb, 4, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 2048, 257, 3, 2, GGML_TYPE_TURBO4_0, GGML_TYPE_COUNT, true));
+
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {
         for (int64_t nb : {1, 7, 65}) {

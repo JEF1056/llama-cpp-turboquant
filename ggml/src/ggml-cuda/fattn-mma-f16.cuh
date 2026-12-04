@@ -493,19 +493,26 @@ static __device__ __forceinline__ void turbo_store_h2(half2 * const __restrict__
 
 template<int stride_tile, bool swz, int nbatch_fa, int nthreads, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int D2, const int stride_bytes, const int col_offset, const int i_sup) {
+        const char * const __restrict__ KV_base, half2 * const __restrict__ tile_KV,
+        const int D2, const int stride_bytes, const int col_offset, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y * warp_size + threadIdx.x;
 #pragma unroll
     for (int row = tid; row < nbatch_fa; row += nthreads) {
-        if (oob_check && row >= i_sup) {
+        bool row_oob = (oob_check && row >= i_sup);
+        int kv_row = k_VKQ_0 + row;
+        if (!row_oob && indices) {
+            kv_row = indices[kv_row];
+            row_oob = (kv_row < 0);
+        }
+        if (row_oob) {
             for (int c = 0; c < D2; ++c) {
                 turbo_store_h2<stride_tile, swz>(tile_KV, row, c, make_half2(0.0f, 0.0f));
             }
             continue;
         }
-        const char * row_ptr = KV_raw + (int64_t)row * stride_bytes;
+        const char * row_ptr = KV_base + (int64_t)kv_row * stride_bytes;
         // For D=128 there is exactly one block per row and col_offset==0.
         // norm is constant within a block; precompute the 16 possible
         // centroid*norm values once instead of recomputing per element.
@@ -551,17 +558,24 @@ static __constant__ float TURBO_CENTROIDS_3BIT_FATTN[8] = {
 };
 template<int stride_tile, bool swz, int nbatch_fa, int nthreads, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo3_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int D2, const int stride_bytes, const int col_offset, const int i_sup) {
+        const char * const __restrict__ KV_base, half2 * const __restrict__ tile_KV,
+        const int D2, const int stride_bytes, const int col_offset, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y * warp_size + threadIdx.x;
 #pragma unroll
     for (int row = tid; row < nbatch_fa; row += nthreads) {
-        if (oob_check && row >= i_sup) {
+        bool row_oob = (oob_check && row >= i_sup);
+        int kv_row = k_VKQ_0 + row;
+        if (!row_oob && indices) {
+            kv_row = indices[kv_row];
+            row_oob = (kv_row < 0);
+        }
+        if (row_oob) {
             for (int c = 0; c < D2; ++c) turbo_store_h2<stride_tile, swz>(tile_KV, row, c, make_half2(0.0f, 0.0f));
             continue;
         }
-        const char * row_ptr = KV_raw + (int64_t)row * stride_bytes;
+        const char * row_ptr = KV_base + (int64_t)kv_row * stride_bytes;
         int c = 0;
         while (c < D2) {
             const int col         = col_offset + c;
@@ -607,17 +621,24 @@ static __constant__ float TURBO_CENTROIDS_2BIT_FATTN[4] = {
 };
 template<int stride_tile, bool swz, int nbatch_fa, int nthreads, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo2_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int D2, const int stride_bytes, const int col_offset, const int i_sup) {
+        const char * const __restrict__ KV_base, half2 * const __restrict__ tile_KV,
+        const int D2, const int stride_bytes, const int col_offset, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y * warp_size + threadIdx.x;
 #pragma unroll
     for (int row = tid; row < nbatch_fa; row += nthreads) {
-        if (oob_check && row >= i_sup) {
+        bool row_oob = (oob_check && row >= i_sup);
+        int kv_row = k_VKQ_0 + row;
+        if (!row_oob && indices) {
+            kv_row = indices[kv_row];
+            row_oob = (kv_row < 0);
+        }
+        if (row_oob) {
             for (int c = 0; c < D2; ++c) turbo_store_h2<stride_tile, swz>(tile_KV, row, c, make_half2(0.0f, 0.0f));
             continue;
         }
-        const char * row_ptr = KV_raw + (int64_t)row * stride_bytes;
+        const char * row_ptr = KV_base + (int64_t)kv_row * stride_bytes;
         int c = 0;
         while (c < D2) {
             const int col         = col_offset + c;
@@ -725,8 +746,9 @@ static __device__ __forceinline__ float flash_attn_ext_turbo6_centroid(const flo
 // that every lane of a warp reaches the centroid shuffles.
 template<int stride_tile, bool swz, int nbatch_fa, int nthreads, int D2, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo6_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int stride_bytes, const int col_offset, const int i_sup) {
+        const char * const __restrict__ KV_base, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid  = threadIdx.y * warp_size + threadIdx.x;
     const int lane = threadIdx.x % 32; // the shuffles below are 32 wide
@@ -743,12 +765,17 @@ static __device__ __forceinline__ void flash_attn_ext_turbo6_load_tile(
         const int row = linear / chunks_per_row;
         const int chunk = linear - row * chunks_per_row;
         const int col = chunk * half2_per_chunk;
-        const bool oob = oob_check && row >= i_sup;
+        bool oob = oob_check && row >= i_sup;
+        int kv_row = k_VKQ_0 + row;
+        if (!oob && indices) {
+            kv_row = indices[kv_row];
+            oob = (kv_row < 0);
+        }
 
         float norm = 0.0f;
         uint32_t qs0 = 0, qs1 = 0, qh = 0;
         if (!oob) {
-            const char * row_ptr = KV_raw + (int64_t) row * stride_bytes;
+            const char * row_ptr = KV_base + (int64_t) kv_row * stride_bytes;
             const int j0 = 2*(col_offset + col); // first of sixteen values, multiple of 16
             const block_turbo6_0 * blk = (const block_turbo6_0 *) row_ptr + j0 / QK_TURBO6;
             const int in_blk = j0 % QK_TURBO6;
@@ -800,8 +827,9 @@ static __device__ __forceinline__ void flash_attn_ext_turbo6_load_tile(
 // multiple of 32 are 16 qs bytes (nibble k of 32-bit word w = value 8w+k) and 4 qh bytes (bit v = value v).
 template<int stride_tile, bool swz, int nbatch_fa, int nthreads, int D2, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo5_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int stride_bytes, const int col_offset, const int i_sup) {
+        const char * const __restrict__ KV_base, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y * warp_size + threadIdx.x;
     constexpr int half2_per_chunk = 16; // 32 values per lane: one quarter of a 128-value block
@@ -813,7 +841,13 @@ static __device__ __forceinline__ void flash_attn_ext_turbo5_load_tile(
         const int row = linear / chunks_per_row;
         const int chunk = linear - row * chunks_per_row;
         const int col = chunk * half2_per_chunk;
-        if (oob_check && row >= i_sup) {
+        bool row_oob = (oob_check && row >= i_sup);
+        int kv_row = k_VKQ_0 + row;
+        if (!row_oob && indices) {
+            kv_row = indices[kv_row];
+            row_oob = (kv_row < 0);
+        }
+        if (row_oob) {
 #pragma unroll
             for (int c = 0; c < half2_per_chunk; c += 4) {
                 turbo_store_u4<stride_tile, swz>(tile_KV, row, col + c, uint4{});
@@ -821,7 +855,7 @@ static __device__ __forceinline__ void flash_attn_ext_turbo5_load_tile(
             continue;
         }
 
-        const char * row_ptr = KV_raw + (int64_t) row * stride_bytes;
+        const char * row_ptr = KV_base + (int64_t) kv_row * stride_bytes;
         const int j0 = 2*(col_offset + col);                // first of 32 values, multiple of 32
         const block_turbo5_0 * blk = (const block_turbo5_0 *) row_ptr + j0 / QK_TURBO5;
         const int in_blk = j0 % QK_TURBO5;                      // 0, 32, 64 or 96
@@ -898,8 +932,9 @@ static __device__ __forceinline__ void flash_attn_ext_turbo5_load_tile(
 // block_turbo4_0 = norm + qs[64] (66 B): rows are only 2-byte aligned, hence the 16-bit packed loads.
 template<int stride_tile, bool swz, int nbatch_fa, int nthreads, int D2, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile_flat(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int stride_bytes, const int col_offset, const int i_sup) {
+        const char * const __restrict__ KV_base, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y * warp_size + threadIdx.x;
     constexpr int half2_per_chunk = 16; // 32 decoded values per lane: one table build per four uint4 stores
@@ -911,7 +946,13 @@ static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile_flat(
         const int row = linear / chunks_per_row;
         const int chunk = linear - row * chunks_per_row;
         const int col = chunk * half2_per_chunk;
-        if (oob_check && row >= i_sup) {
+        bool row_oob = (oob_check && row >= i_sup);
+        int kv_row = k_VKQ_0 + row;
+        if (!row_oob && indices) {
+            kv_row = indices[kv_row];
+            row_oob = (kv_row < 0);
+        }
+        if (row_oob) {
 #pragma unroll
             for (int c = 0; c < half2_per_chunk; c += 4) {
                 turbo_store_u4<stride_tile, swz>(tile_KV, row, col + c, uint4{});
@@ -919,7 +960,7 @@ static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile_flat(
             continue;
         }
 
-        const char * row_ptr = KV_raw + (int64_t) row * stride_bytes;
+        const char * row_ptr = KV_base + (int64_t) kv_row * stride_bytes;
         const int j0 = 2 * (col_offset + col);          // first of 32 values, multiple of 32
         const block_turbo4_0 * blk = (const block_turbo4_0 *) row_ptr + j0 / QK_TURBO4;
         const int in_blk = j0 % QK_TURBO4;              // qs offset in_blk/2 is a multiple of 16 -> 16-bit aligned
@@ -972,8 +1013,9 @@ static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile_flat(
 // from 8 packed bytes (four 16-bit loads), so a 256-wide row is eight lanes of contiguous packed reads.
 template<int stride_tile, bool swz, int nbatch_fa, int nthreads, int D2, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo2_load_tile_flat(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int stride_bytes, const int col_offset, const int i_sup) {
+        const char * const __restrict__ KV_base, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y * warp_size + threadIdx.x;
     constexpr int half2_per_chunk = 16;
@@ -985,7 +1027,13 @@ static __device__ __forceinline__ void flash_attn_ext_turbo2_load_tile_flat(
         const int row = linear / chunks_per_row;
         const int chunk = linear - row * chunks_per_row;
         const int col = chunk * half2_per_chunk;
-        if (oob_check && row >= i_sup) {
+        bool row_oob = (oob_check && row >= i_sup);
+        int kv_row = k_VKQ_0 + row;
+        if (!row_oob && indices) {
+            kv_row = indices[kv_row];
+            row_oob = (kv_row < 0);
+        }
+        if (row_oob) {
 #pragma unroll
             for (int c = 0; c < half2_per_chunk; c += 4) {
                 turbo_store_u4<stride_tile, swz>(tile_KV, row, col + c, uint4{});
@@ -993,7 +1041,7 @@ static __device__ __forceinline__ void flash_attn_ext_turbo2_load_tile_flat(
             continue;
         }
 
-        const char * row_ptr = KV_raw + (int64_t) row * stride_bytes;
+        const char * row_ptr = KV_base + (int64_t) kv_row * stride_bytes;
         const int j0 = 2 * (col_offset + col);
         const block_turbo2_0 * blk = (const block_turbo2_0 *) row_ptr + j0 / QK_TURBO2;
         const int in_blk = j0 % QK_TURBO2;
@@ -1267,23 +1315,23 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                           "only turbo2/3/4, turbo6 or turbo5 K supported on the MMA turbo path");
             static_assert(nbatch_K2 == DKQ/2, "turbo MMA load assumes full-row K tiles (nbatch_K2==DKQ/2)");
             constexpr int nthreads_turbo = nwarps * ggml_cuda_get_physical_warp_size();
-            const char * K_raw = (const char *) K_h2 + int64_t(k_VKQ_0) * stride_K;
+            const char * K_base = (const char *) K_h2;
             (void) k0_diff;
             if constexpr (type_K == GGML_TYPE_TURBO4_0) {
                 flash_attn_ext_turbo4_load_tile_flat<stride_tile_K, swz, nbatch_fa, nthreads_turbo, DKQ/2, oob_check>
-                    (K_raw, tile_K, stride_K, k0_start, k_VKQ_sup);
+                    (K_base, tile_K, stride_K, k0_start, k_VKQ_0, k_VKQ_sup, indices);
             } else if constexpr (type_K == GGML_TYPE_TURBO6_0) {
                 flash_attn_ext_turbo6_load_tile<stride_tile_K, swz, nbatch_fa, nthreads_turbo, DKQ/2, oob_check>
-                    (K_raw, tile_K, stride_K, k0_start, k_VKQ_sup);
+                    (K_base, tile_K, stride_K, k0_start, k_VKQ_0, k_VKQ_sup, indices);
             } else if constexpr (type_K == GGML_TYPE_TURBO5_0) {
                 flash_attn_ext_turbo5_load_tile<stride_tile_K, swz, nbatch_fa, nthreads_turbo, DKQ/2, oob_check>
-                    (K_raw, tile_K, stride_K, k0_start, k_VKQ_sup);
+                    (K_base, tile_K, stride_K, k0_start, k_VKQ_0, k_VKQ_sup, indices);
             } else if constexpr (type_K == GGML_TYPE_TURBO3_0) {
                 flash_attn_ext_turbo3_load_tile<stride_tile_K, swz, nbatch_fa, nthreads_turbo, oob_check>
-                    (K_raw, tile_K, k0_diff, stride_K, k0_start, k_VKQ_sup);
+                    (K_base, tile_K, k0_diff, stride_K, k0_start, k_VKQ_0, k_VKQ_sup, indices);
             } else {
                 flash_attn_ext_turbo2_load_tile_flat<stride_tile_K, swz, nbatch_fa, nthreads_turbo, DKQ/2, oob_check>
-                    (K_raw, tile_K, stride_K, k0_start, k_VKQ_sup);
+                    (K_base, tile_K, stride_K, k0_start, k_VKQ_0, k_VKQ_sup, indices);
             }
             __syncthreads();
         } else if constexpr (nstages <= 1) {
@@ -1701,23 +1749,23 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             static_assert(!V_is_K_view, "turbo MMA path never uses V_is_K_view");
             static_assert(nbatch_V2 == DV/2, "turbo MMA load assumes full-row V tiles (nbatch_V2==DV/2)");
             constexpr int nthreads_turbo = nwarps * ggml_cuda_get_physical_warp_size();
-            const char * V_raw = (const char *) V_h2 + int64_t(k_VKQ_0) * stride_V;
+            const char * V_base = (const char *) V_h2;
             (void) i0_diff;
             if constexpr (type_V == GGML_TYPE_TURBO4_0) {
                 flash_attn_ext_turbo4_load_tile_flat<stride_tile_V, swz, nbatch_fa, nthreads_turbo, DV/2, oob_check>
-                    (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
+                    (V_base, tile_V, stride_V, i0_start/2, k_VKQ_0, k_VKQ_sup, indices);
             } else if constexpr (type_V == GGML_TYPE_TURBO6_0) {
                 flash_attn_ext_turbo6_load_tile<stride_tile_V, swz, nbatch_fa, nthreads_turbo, DV/2, oob_check>
-                    (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
+                    (V_base, tile_V, stride_V, i0_start/2, k_VKQ_0, k_VKQ_sup, indices);
             } else if constexpr (type_V == GGML_TYPE_TURBO5_0) {
                 flash_attn_ext_turbo5_load_tile<stride_tile_V, swz, nbatch_fa, nthreads_turbo, DV/2, oob_check>
-                    (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
+                    (V_base, tile_V, stride_V, i0_start/2, k_VKQ_0, k_VKQ_sup, indices);
             } else if constexpr (type_V == GGML_TYPE_TURBO3_0) {
                 flash_attn_ext_turbo3_load_tile<stride_tile_V, swz, nbatch_fa, nthreads_turbo, oob_check>
-                    (V_raw, tile_V, i0_diff/2, stride_V, i0_start/2, k_VKQ_sup);
+                    (V_base, tile_V, i0_diff/2, stride_V, i0_start/2, k_VKQ_0, k_VKQ_sup, indices);
             } else {
                 flash_attn_ext_turbo2_load_tile_flat<stride_tile_V, swz, nbatch_fa, nthreads_turbo, DV/2, oob_check>
-                    (V_raw, tile_V, stride_V, i0_start/2, k_VKQ_sup);
+                    (V_base, tile_V, stride_V, i0_start/2, k_VKQ_0, k_VKQ_sup, indices);
             }
             __syncthreads();
         } else if constexpr (nstages <= 1) {
@@ -2794,7 +2842,8 @@ static __global__ void flash_attn_ext_f16(
 
     // Rotate the K/V block order: kbc uses K/V block (kbc - kbc_tile) % iter_k instead of kbc % iter_k, kbc_tile is the start of the CUDA block that started the tile.
     // Then concurrent CUDA blocks use the same K/V blocks and can share them in L2. Only with multi-stage loading, else they all wait for the same K/V data.
-    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
+    constexpr bool is_turbo_kv = (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16);
+    constexpr bool rotate = !is_turbo_kv && ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
     const int kbc0     = kbc;
     int       kbc_tile = kbc;
     if (rotate && kb0_start != 0) {

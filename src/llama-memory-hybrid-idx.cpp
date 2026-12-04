@@ -63,10 +63,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
+        const auto is_turbo = [](ggml_type t) {
+            return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 ||
+                   t == GGML_TYPE_TURBO4_0 || t == GGML_TYPE_TURBO5_0 ||
+                   t == GGML_TYPE_TURBO6_0;
+        };
+        const ggml_type idx_type_k = is_turbo(type_k) ? GGML_TYPE_Q8_0 : type_k;
+        const ggml_type idx_type_v = is_turbo(type_v) ? GGML_TYPE_Q8_0 : type_v;
+
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, idx_type_k, idx_type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
