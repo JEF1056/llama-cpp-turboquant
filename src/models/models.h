@@ -3195,12 +3195,35 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        ggml_tensor * build_layer_attn_slice(
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                        int64_t   row0,
+                        int64_t   width,
+                            int   il);
+
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
+                    ggml_tensor * sel,
+                    ggml_tensor * sel_rows,
+                        int64_t   n_sel,
+                          float   kq_scale,
+                            int   il);
+
+        ggml_tensor * build_attn_qsa_slice(
+        llm_graph_input_attn_kv * inp,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                    ggml_tensor * k_idxs_b,
+                    ggml_tensor * v_idxs_b,
                     ggml_tensor * sel,
                     ggml_tensor * sel_rows,
                         int64_t   n_sel,
@@ -3218,6 +3241,17 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor ** sel_rows,
+                            int   il);
+
+        ggml_tensor * build_qsa_sel_slice(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * pos_b,
+                    ggml_tensor * k_idxs_b,
+                    ggml_tensor * pool_mask_b,
+                    ggml_tensor * tail_idxs_b,
                     ggml_tensor ** sel_rows,
                             int   il);
 

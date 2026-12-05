@@ -3183,7 +3183,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool output_all   = cparams.embeddings;
     // non-causal attention needs the whole sequence in one ubatch
     const bool embd_all     = output_all || !cparams.causal_attn;
-    const bool has_samplers = !sampling.samplers.empty();
+    const bool has_samplers = !cparams.mtp_chain && !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
@@ -3336,8 +3336,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     };
 
     // start a new sampling transaction for this logical batch
-    for (const auto & entry : sampling.samplers) {
-        llama_sampler_backend_begin(entry.second);
+    if (has_samplers) {
+        for (const auto & entry : sampling.samplers) {
+            llama_sampler_backend_begin(entry.second);
+        }
     }
 
     int64_t n_outputs_prev = 0;
@@ -3452,7 +3454,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 && (cparams.mtp_chain || needs_raw_logits(ubatch, sampling.samplers))) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(res->get_sched(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -5898,7 +5900,7 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 }
 
 bool llama_model_supports_mtp_chain(const llama_model * model) {
-    return model != nullptr && model->arch == LLM_ARCH_QWEN35;
+    return model != nullptr && (model->arch == LLM_ARCH_QWEN35 || model->arch == LLM_ARCH_QWEN4EXP);
 }
 
 bool llama_model_uses_shared_position_draft(const llama_model * model) {

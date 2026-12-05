@@ -5085,7 +5085,7 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (cparams.mtp_chain || samplers.empty() || !res->t_logits) {
         return;
     }
 
