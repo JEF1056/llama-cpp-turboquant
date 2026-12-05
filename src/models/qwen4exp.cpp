@@ -860,12 +860,19 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->pool_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+    if (mctx_hyb->has_dev_kpool()) {
+        inp->pool_cells = mctx_hyb->build_input_pool_cells(ctx0, n_pool);
+        inp->pool_idxs  = mctx_hyb->build_input_pool_idxs(ctx0, n_pool);
+    } else {
+        inp->pool_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        inp->pool_idxs   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+        ggml_set_input(inp->pool_cells);
+        ggml_set_input(inp->pool_idxs);
+        ggml_build_forward_expand(gf, inp->pool_cells);
+        ggml_build_forward_expand(gf, inp->pool_idxs);
+    }
     inp->pool_ranges = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
     inp->tail_idxs   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-    ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
     ggml_set_input(inp->pool_ranges);
     ggml_set_name(inp->pool_ranges, "pool_ranges");
     ggml_set_input(inp->tail_idxs);
@@ -873,8 +880,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_name(inp->pool_mask, "pool_mask");
 
     // set_input fills them all, so keep them allocated even when no op reads them
-    ggml_build_forward_expand(gf, inp->pool_cells);
-    ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 

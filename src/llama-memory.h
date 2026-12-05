@@ -174,6 +174,9 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // optional backend wiring called by llama_context once backends are initialized (before sched_reserve)
+    virtual void set_backends(const std::vector<ggml_backend_t> & backends) { GGML_UNUSED(backends); }
+
     //
     // ops
     //

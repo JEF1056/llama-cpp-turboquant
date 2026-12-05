@@ -935,6 +935,10 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        if (memory) {
+            memory->set_backends(backend_ptrs);
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
