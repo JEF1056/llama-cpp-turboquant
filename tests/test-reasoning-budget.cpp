@@ -512,6 +512,22 @@ int main(void) {
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
 
+    // Verify common_reasoning_budget_forced_token() matches FORCING state
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, {{100}}, {{101}}, {102, 101}, 1, REASONING_BUDGET_IDLE);
+        GGML_ASSERT(common_reasoning_budget_forced_token(nullptr) == LLAMA_TOKEN_NULL);
+        GGML_ASSERT(common_reasoning_budget_forced_token(sampler) == LLAMA_TOKEN_NULL);
+        llama_sampler_accept(sampler, 100); // COUNTING rem=1
+        GGML_ASSERT(common_reasoning_budget_forced_token(sampler) == LLAMA_TOKEN_NULL);
+        llama_sampler_accept(sampler, 50);  // FORCING pos=0
+        GGML_ASSERT(common_reasoning_budget_forced_token(sampler) == 102);
+        llama_sampler_accept(sampler, 102); // FORCING pos=1
+        GGML_ASSERT(common_reasoning_budget_forced_token(sampler) == 101);
+        llama_sampler_accept(sampler, 101); // DONE
+        GGML_ASSERT(common_reasoning_budget_forced_token(sampler) == LLAMA_TOKEN_NULL);
+        llama_sampler_free(sampler);
+    }
+
     printf("OK (12 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
