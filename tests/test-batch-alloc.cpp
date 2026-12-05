@@ -685,6 +685,80 @@ static void test_split(testing & t) {
         t.assert_equal(1, ub.seq_idx[1]);
     });
 
+    t.test("split_equal_strided", [&](testing & t) {
+        {
+            batch_builder bb;
+            bb.add(0, {0}, true);
+            bb.add(0, {2}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_equal(8, true, 0);
+            t.assert_equal(2u, ub.n_tokens);
+            t.assert_equal(2u, ub.n_seqs);
+            t.assert_equal(0, ub.seq_id_unq[0]);
+            t.assert_equal(2, ub.seq_id_unq[1]);
+            t.assert_equal(0u, ba.split_equal(8, true, 0).n_tokens);
+        }
+
+        {
+            batch_builder bb(2, nullptr, 6);
+            bb.add(0, {0}, true);
+            bb.add(0, {2}, true);
+            bb.add(0, {4}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_equal(8, true, 0);
+            t.assert_equal(3u, ub.n_tokens);
+            t.assert_equal(3u, ub.n_seqs);
+            t.assert_equal(0, ub.seq_id_unq[0]);
+            t.assert_equal(2, ub.seq_id_unq[1]);
+            t.assert_equal(4, ub.seq_id_unq[2]);
+            t.assert_equal(0u, ba.split_equal(8, true, 0).n_tokens);
+        }
+
+        {
+            batch_builder bb;
+            bb.add(0, {0}, true);
+            bb.add(0, {1}, true);
+            bb.add(0, {3}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_equal(8, true, 0);
+            t.assert_equal(2u, ub.n_seqs);
+            t.assert_equal(0, ub.seq_id_unq[0]);
+            t.assert_equal(1, ub.seq_id_unq[1]);
+
+            ub = ba.split_equal(8, true, 0);
+            t.assert_equal(1u, ub.n_seqs);
+            t.assert_equal(3, ub.seq_id_unq[0]);
+            t.assert_equal(0u, ba.split_equal(8, true, 0).n_tokens);
+        }
+
+        {
+            batch_builder bb;
+            bb.add(0, {2}, true);
+            bb.add(0, {0}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_equal(8, true, 0);
+            t.assert_equal(1u, ub.n_seqs);
+            t.assert_equal(2, ub.seq_id_unq[0]);
+
+            ub = ba.split_equal(8, true, 0);
+            t.assert_equal(1u, ub.n_seqs);
+            t.assert_equal(0, ub.seq_id_unq[0]);
+            t.assert_equal(0u, ba.split_equal(8, true, 0).n_tokens);
+        }
+    });
+
     t.test("split_seq_per_sequence", [&](testing & t) {
         batch_builder bb;
         for (llama_seq_id s = 0; s < 3; ++s) {

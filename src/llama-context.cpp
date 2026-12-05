@@ -173,7 +173,7 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 };
 
 // batches of up to this many tokens (decode, speculative verify) get their own graph arena
-static constexpr uint32_t n_tokens_small = 8;
+static constexpr uint32_t n_tokens_small = 16;
 
 llama_context::llama_context(
         const llama_model & model,

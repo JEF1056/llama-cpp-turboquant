@@ -814,8 +814,13 @@ static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
             sinfo.idxs[s].resize(1, 0);
         }
 
-        if (n_stream > 1 && sinfo.s1 - sinfo.s0 + 1 != ns) {
-            throw std::runtime_error("DSV4 compressed streams are not contiguous in ubatch");
+        if (n_stream > 1 && ns > 1) {
+            const int step = sinfo.strm[1] - sinfo.strm[0];
+            for (uint32_t s = 1; s < ns; ++s) {
+                if (sinfo.strm[s] <= sinfo.strm[s - 1] || sinfo.strm[s] != sinfo.strm[0] + (int) s*step) {
+                    throw std::runtime_error("DSV4 compressed streams do not have constant ascending stride in ubatch");
+                }
+            }
         }
 
         sinfos.push_back(std::move(sinfo));

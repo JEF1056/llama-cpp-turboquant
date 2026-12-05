@@ -731,6 +731,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     std::vector<seq_set_t> cur_seq_set;
 
     llama_seq_id last_seq_id = -1;
+    llama_seq_id seq_step    = 0;
 
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -748,12 +749,21 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             }
         }
 
-        // accept only increasing sequence ids
+        // accept only strictly increasing constant-stride sequence ids (get_k/get_v index streams via nb[3])
         if (sequential) {
-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
+            const llama_seq_id sid = batch.seq_id[i][0];
+            if (cur_seq_set.size() == 1) {
+                add = add && (sid > last_seq_id);
+            } else if (cur_seq_set.size() >= 2) {
+                add = add && (sid == last_seq_id + seq_step);
+            }
         }
 
         if (add) {
+            if (cur_seq_set.size() == 1) {
+                seq_step = batch.seq_id[i][0] - last_seq_id;
+            }
+
             cur_seq_set.push_back(seq_set[i]);
 
             last_seq_id = batch.seq_id[i][0];
