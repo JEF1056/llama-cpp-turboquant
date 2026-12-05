@@ -326,8 +326,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         auto & nextn = layers[il].nextn;
         nextn.eh_proj      = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,      "weight", il), { 2*n_embd, n_embd }, mtp_flags);
         nextn.enorm        = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,        "weight", il), { n_embd }, mtp_flags);
-        // RMS per hc stream of the trunk residual, so the gammas load as [n_embd, hc] like the mixer norms
-        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
+        // one RMS over the whole hc*n_embd trunk residual, not per hc stream (as in the reference MTP)
+        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { hc_dim }, mtp_flags);
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_NOT_REQUIRED | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags | TENSOR_NOT_REQUIRED);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags | TENSOR_NOT_REQUIRED);
@@ -560,7 +560,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
-        // "l_last" is the layer output name that build_cvec and imatrix look for
+        res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
     }
 
@@ -742,7 +742,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     if (params.cparams.mtp_chain && ubatch.n_seqs_unq == 1 && ubatch.token) {
         auto build_proj = [&](ggml_tensor * tok_in, ggml_tensor * h_in) -> ggml_tensor * {
             const int64_t w = tok_in->ne[1];
-            ggml_tensor * h_norm_b = build_norm(h_in, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+            ggml_tensor * h_flat   = ggml_reshape_2d(ctx0, h_in, n_embd*hc, w);
+            ggml_tensor * h_norm_b = build_norm(h_flat, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+            h_norm_b = ggml_reshape_3d(ctx0, h_norm_b, n_embd, hc, w);
             ggml_tensor * e_norm_b = build_norm(tok_in, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
             e_norm_b = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm_b, n_embd, 1, w), n_embd, hc, w, 1);
 
@@ -777,7 +779,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         }
 
         // project the full batch once so host leaf inputs reach split ops intact
-        ggml_tensor * res_hc_all = build_proj(tok_embd, ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens));
+        ggml_tensor * res_hc_all = build_proj(tok_embd, h);
 
         if (n_catchup > 0) {
             ggml_tensor * res_hc_c = ggml_view_3d(ctx0, res_hc_all, n_embd, hc, n_catchup,
@@ -823,7 +825,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         return;
     }
 
-    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
