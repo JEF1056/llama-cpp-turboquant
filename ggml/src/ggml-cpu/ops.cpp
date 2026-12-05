@@ -13417,10 +13417,11 @@ void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
-    const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * w = dst->src[2]; // weights
-    const ggml_tensor * m = dst->src[3]; // mask
+    const ggml_tensor * q      = dst->src[0];
+    const ggml_tensor * k      = dst->src[1];
+    const ggml_tensor * w      = dst->src[2]; // weights
+    const ggml_tensor * m      = dst->src[3]; // mask
+    const ggml_tensor * k_idxs = dst->src[4]; // optional K row indirection
 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
@@ -13448,7 +13449,16 @@ void ggml_compute_forward_lightning_indexer(
     const int n_head    = q->ne[1];
     const int n_tokens  = q->ne[2];
     const int n_stream  = q->ne[3];
-    const int n_kv      = k->ne[2];
+    const int n_kv      = dst->ne[0];
+
+    const int32_t * k_idxs_data = nullptr;
+    if (k_idxs != nullptr) {
+        GGML_ASSERT(k_idxs->type == GGML_TYPE_I32);
+        GGML_ASSERT(ggml_is_contiguous(k_idxs));
+        GGML_ASSERT(k_idxs->ne[0] == n_kv);
+        GGML_ASSERT(k_idxs->ne[1] == 1 && k_idxs->ne[2] == 1 && k_idxs->ne[3] == 1);
+        k_idxs_data = (const int32_t *) k_idxs->data;
+    }
 
     ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
@@ -13458,7 +13468,7 @@ void ggml_compute_forward_lightning_indexer(
     const int nth = params->nth;
 
     // (temporary) buffer for K converted to float
-    float * k_row_f32 = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
+    float * k_row_f32_buf = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -13473,20 +13483,25 @@ void ggml_compute_forward_lightning_indexer(
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
-                if (k_to_float) {
-                    k_to_float(k_row, k_row_f32, n_embd);
-                } else {
-                    k_row_f32 = (float *) k_row;
-                }
+                const int32_t k_row_idx = k_idxs_data ? k_idxs_data[ik] : ik;
                 float score = 0.0f;
-                for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
-                    float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
-                    score += MAX(qk, 0.0f) * w_row[h];
+                if (k_row_idx >= 0) {
+                    GGML_ASSERT(k_row_idx < nek2);
+                    char * k_row = (char *) k->data + (size_t) k_row_idx*nbk2 + s*nbk3;
+                    const float * k_row_f32 = k_row_f32_buf;
+                    if (k_to_float) {
+                        k_to_float(k_row, k_row_f32_buf, n_embd);
+                    } else {
+                        k_row_f32 = (float *) k_row;
+                    }
+                    for (int h = 0; h < n_head; ++h) {
+                        // dot product of q and k for head h
+                        float qk = 0.0f;
+                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
+                        // ReLU and weights (prescaled)
+                        score += MAX(qk, 0.0f) * w_row[h];
+                    }
                 }
                 // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
