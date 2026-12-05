@@ -1189,6 +1189,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
     "TOP_K_ROWS",
+    "KQ_MASK",
+    "POOL_MASK",
 
     "UNARY",
 
@@ -1210,7 +1212,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1308,6 +1310,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "top_k_rows(top_k, score, blocks, extra)",
+    "kq_mask(cell_pos, cell_seq, q_meta, ...)",
+    "pool_mask(ranges)",
 
     "unary(x)",
 
@@ -1329,7 +1333,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7092,6 +7096,90 @@ struct ggml_tensor * ggml_top_k_rows(
     result->src[1] = score;
     result->src[2] = blocks;
     result->src[3] = extra;
+
+    return result;
+}
+
+// ggml_kq_mask
+
+struct ggml_tensor * ggml_kq_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cell_pos,
+        struct ggml_tensor  * cell_seq,
+        struct ggml_tensor  * q_meta,
+        struct ggml_tensor  * rows,
+        struct ggml_tensor  * cell_ext,
+        enum ggml_type        type,
+        int64_t               n_kv,
+        int64_t               n_stream,
+        int32_t               n_swa,
+        int32_t               swa_type,
+        int32_t               flags) {
+    GGML_ASSERT(cell_pos != NULL && cell_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_pos));
+    GGML_ASSERT(cell_seq != NULL && cell_seq->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_seq));
+    GGML_ASSERT(q_meta   != NULL && q_meta->type   == GGML_TYPE_I32 && ggml_is_contiguous(q_meta));
+
+    GGML_ASSERT(cell_seq->ne[0] == cell_pos->ne[0]);
+    GGML_ASSERT(cell_seq->ne[1] == 8);
+    GGML_ASSERT(cell_seq->ne[2] == cell_pos->ne[1]);
+    GGML_ASSERT(q_meta->ne[0]   == 6);
+    GGML_ASSERT(n_kv > 0 && n_stream > 0);
+    GGML_ASSERT(q_meta->ne[1] % n_stream == 0);
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    if (rows != NULL) {
+        GGML_ASSERT(rows->type == GGML_TYPE_I32 && ggml_is_contiguous(rows));
+        GGML_ASSERT(rows->ne[0] == n_kv && rows->ne[1] == n_stream);
+    } else {
+        GGML_ASSERT(n_kv <= cell_pos->ne[0]);
+    }
+
+    const bool is_2d = (flags & GGML_KQ_MASK_FLAG_IS_2D) != 0;
+    if (is_2d) {
+        GGML_ASSERT(cell_ext != NULL && cell_ext->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_ext));
+        GGML_ASSERT(cell_ext->ne[0] == cell_pos->ne[0]);
+        GGML_ASSERT(cell_ext->ne[1] == 2);
+        GGML_ASSERT(cell_ext->ne[2] == cell_pos->ne[1]);
+    }
+
+    const int64_t n_tps = q_meta->ne[1] / n_stream;
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_kv, n_tps, 1, n_stream);
+
+    ggml_set_op_params_i32(result, 0, n_swa);
+    ggml_set_op_params_i32(result, 1, swa_type);
+    ggml_set_op_params_i32(result, 2, flags);
+
+    result->op     = GGML_OP_KQ_MASK;
+    result->src[0] = cell_pos;
+    result->src[1] = cell_seq;
+    result->src[2] = q_meta;
+    if (is_2d) {
+        result->src[3] = cell_ext;
+        result->src[4] = rows;
+    } else {
+        result->src[3] = rows;
+        result->src[4] = NULL;
+    }
+
+    return result;
+}
+
+// ggml_pool_mask
+
+struct ggml_tensor * ggml_pool_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ranges,
+        enum ggml_type        type,
+        int64_t               n_pool) {
+    GGML_ASSERT(ranges != NULL && ranges->type == GGML_TYPE_I32 && ggml_is_contiguous(ranges));
+    GGML_ASSERT(ranges->ne[0] == 2 && ranges->ne[2] == 1 && ranges->ne[3] == 1);
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(n_pool > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, type, n_pool, ranges->ne[1]);
+
+    result->op     = GGML_OP_POOL_MASK;
+    result->src[0] = ranges;
 
     return result;
 }

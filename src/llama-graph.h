@@ -387,9 +387,11 @@ public:
 //   rows != nullptr: [n_kv_rows, n_batch/n_slices, 1, n_slices]
 //   rows == nullptr: [n_kv,      n_batch/n_stream, 1, n_stream]
 struct llm_attn_mask {
-    ggml_tensor * raw  = nullptr;
-    ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
-    uint32_t      n_kv = 0;
+    ggml_tensor * raw    = nullptr;
+    ggml_tensor * rows   = nullptr; // I32 [n_kv_rows, n_slices]
+    ggml_tensor * q_meta = nullptr; // I32 [6, n_tokens] (for GPU-built kq_mask)
+    uint32_t      n_kv   = 0;
+    bool          is_2d  = false;
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;

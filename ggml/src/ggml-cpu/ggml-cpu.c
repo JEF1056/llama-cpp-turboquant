@@ -1298,6 +1298,9 @@ static inline void ggml_deinterleave_f32(
     }
 }
 
+void ggml_compute_forward_kq_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_pool_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+
 // ggml_compute_forward_mul_mat
 
 static void ggml_compute_forward_mul_mat_one_chunk(
@@ -1669,6 +1672,9 @@ UseGgmlGemm2:;
 
     ggml_compute_forward_mul_mat_scale(params, dst);
 }
+
+void ggml_compute_forward_kq_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_pool_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 
 // ggml_compute_forward_mul_mat_id
 
@@ -2504,6 +2510,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_rows(params, tensor);
             } break;
+        case GGML_OP_KQ_MASK:
+            {
+                ggml_compute_forward_kq_mask(params, tensor);
+            } break;
+        case GGML_OP_POOL_MASK:
+            {
+                ggml_compute_forward_pool_mask(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2689,6 +2703,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
         case GGML_OP_TOP_K_ROWS:
+        case GGML_OP_KQ_MASK:
+        case GGML_OP_POOL_MASK:
             {
                 n_tasks = n_threads;
             } break;

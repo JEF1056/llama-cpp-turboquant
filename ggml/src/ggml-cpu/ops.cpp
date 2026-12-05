@@ -12647,6 +12647,161 @@ void ggml_compute_forward_top_k_rows(
         }
     }
 }
+
+// ggml_compute_forward_kq_mask
+
+static inline bool ggml_kq_mask_is_masked_swa(int32_t n_swa, int32_t swa_type, int32_t p0, int32_t p1) {
+    switch (swa_type) {
+        case 0: // LLAMA_SWA_TYPE_NONE
+            return false;
+        case 1: // LLAMA_SWA_TYPE_STANDARD
+            return p1 - p0 >= n_swa;
+        case 2: // LLAMA_SWA_TYPE_CHUNKED
+            return p0 < (p1 / n_swa) * n_swa;
+        case 3: // LLAMA_SWA_TYPE_SYMMETRIC
+            {
+                const int32_t half_n_swa = n_swa / 2;
+                const int32_t pos_diff   = p1 - p0;
+                return pos_diff < -half_n_swa || pos_diff > half_n_swa;
+            }
+        default:
+            return false;
+    }
+}
+
+extern "C" void ggml_compute_forward_kq_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cell_pos = dst->src[0];
+    const ggml_tensor * cell_seq = dst->src[1];
+    const ggml_tensor * q_meta   = dst->src[2];
+
+    const int32_t n_swa    = ggml_get_op_params_i32(dst, 0);
+    const int32_t swa_type = ggml_get_op_params_i32(dst, 1);
+    const int32_t flags    = ggml_get_op_params_i32(dst, 2);
+
+    const bool causal   = (flags & GGML_KQ_MASK_FLAG_CAUSAL)   != 0;
+    const bool is_2d    = (flags & GGML_KQ_MASK_FLAG_IS_2D)    != 0;
+    const bool alibi    = (flags & GGML_KQ_MASK_FLAG_ALIBI)    != 0;
+    const bool swa_full = (flags & GGML_KQ_MASK_FLAG_SWA_FULL) != 0;
+
+    const ggml_tensor * cell_ext = is_2d ? dst->src[3] : nullptr;
+    const ggml_tensor * rows     = is_2d ? dst->src[4] : dst->src[3];
+
+    const int64_t kv_size  = cell_pos->ne[0];
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_tps    = dst->ne[1];
+    const int64_t n_stream = dst->ne[3];
+    const int64_t n_tokens = n_tps * n_stream;
+
+    const int32_t  * pos_ptr  = (const int32_t  *) cell_pos->data;
+    const uint32_t * seq_ptr  = (const uint32_t *) cell_seq->data;
+    const int32_t  * qm_ptr   = (const int32_t  *) q_meta->data;
+    const int32_t  * ext_ptr  = cell_ext ? (const int32_t *) cell_ext->data : nullptr;
+    const int32_t  * rows_ptr = rows     ? (const int32_t *) rows->data     : nullptr;
+
+    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t i = ith; i < n_tokens; i += nth) {
+        const int64_t s  = i / n_tps;
+        const int64_t ii = i % n_tps;
+
+        const int32_t seq_id      = qm_ptr[i * 6 + 0];
+        const int32_t p1          = qm_ptr[i * 6 + 1];
+        const int32_t p1_x        = qm_ptr[i * 6 + 2];
+        const int32_t p1_y        = qm_ptr[i * 6 + 3];
+        const int32_t seq_pos_min = qm_ptr[i * 6 + 4];
+        const int32_t strm        = qm_ptr[i * 6 + 5];
+
+        const int32_t  * cpos = pos_ptr + (int64_t) strm * kv_size;
+        const uint32_t * cseq = seq_ptr + ((int64_t) strm * 8 + (seq_id >> 5)) * kv_size;
+        const uint32_t   sbit = 1u << (seq_id & 31);
+        const int32_t  * cext = ext_ptr ? ext_ptr + (int64_t) strm * 2 * kv_size : nullptr;
+        const int32_t  * rptr = rows_ptr ? rows_ptr + s * n_kv : nullptr;
+
+        char * dst_row = (char *) dst->data + ii * dst->nb[1] + s * dst->nb[3];
+
+        for (int64_t c = 0; c < n_kv; ++c) {
+            const int32_t j = rptr ? rptr[c] : (int32_t) c;
+            bool drop = (j < 0);
+            int32_t p0 = -1;
+
+            if (!drop) {
+                p0 = cpos[j];
+                if (p0 < 0 || (cseq[j] & sbit) == 0) {
+                    drop = true;
+                }
+            }
+
+            if (!drop && causal) {
+                if (p0 > p1) {
+                    drop = true;
+                } else if (is_2d && p0 == p1) {
+                    const int32_t p0_x = cext[j];
+                    const int32_t p0_y = cext[kv_size + j];
+                    if (p0_y > p1_y || (p0_y == p1_y && p0_x > p1_x)) {
+                        drop = true;
+                    }
+                }
+            }
+
+            if (!drop && swa_type != 0) {
+                const bool in_span = swa_full && p0 >= seq_pos_min;
+                if (!in_span && ggml_kq_mask_is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    drop = true;
+                }
+            }
+
+            const float val = drop ? -INFINITY : (alibi ? (float) (-std::abs(p0 - p1)) : 0.0f);
+            if (dst->type == GGML_TYPE_F16) {
+                ((ggml_fp16_t *) dst_row)[c] = GGML_CPU_FP32_TO_FP16(val);
+            } else {
+                ((float *) dst_row)[c] = val;
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_pool_mask
+
+extern "C" void ggml_compute_forward_pool_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * ranges = dst->src[0];
+    const int32_t     * rptr   = (const int32_t *) ranges->data;
+
+    const int64_t n_pool   = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+
+    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t i = ith; i < n_tokens; i += nth) {
+        const int32_t start = rptr[i * 2 + 0];
+        const int32_t end   = rptr[i * 2 + 1];
+
+        char * dst_row = (char *) dst->data + i * dst->nb[1];
+
+        if (dst->type == GGML_TYPE_F16) {
+            const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+            const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+            ggml_fp16_t * row = (ggml_fp16_t *) dst_row;
+            for (int64_t c = 0; c < n_pool; ++c) {
+                row[c] = (c >= start && c < end) ? keep : drop;
+            }
+        } else {
+            float * row = (float *) dst_row;
+            for (int64_t c = 0; c < n_pool; ++c) {
+                row[c] = (c >= start && c < end) ? 0.0f : -INFINITY;
+            }
+        }
+    }
+}
 // ggml_compute_forward_rwkv_wkv7
 
 static void ggml_compute_forward_rwkv_wkv7_f32(

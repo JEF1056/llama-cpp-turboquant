@@ -1999,11 +1999,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<common_speculative_adaptive> adaptive_ctrl;
 
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
-    // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
-    // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
+    // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id.
+    // When pending_h_on_dev[seq_id] is true, row n_batch_tgt + seq_id holds the pending row on device (copied D2D
+    // in process()/accept()) so neither D2H nor H2D is needed across target/draft steps.
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
-    std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+    std::vector<int32_t> verify_row0;      // [n_seq] device row of the first verify row, see verify_h_rows
+    std::vector<bool>    pending_h_on_dev; // [n_seq] true when row n_batch_tgt + seq_id holds pending_h on device
+
+    void ensure_pending_h_dev(llama_seq_id seq_id) {
+        if (dev_rows && !pending_h_on_dev[seq_id]) {
+            llama_set_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+            pending_h_on_dev[seq_id] = true;
+        }
+    }
+
+    void stash_pending_h_row(llama_seq_id seq_id, int32_t src_row) {
+        if (llama_copy_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_id, src_row, 1)) {
+            pending_h_on_dev[seq_id] = true;
+        } else {
+            llama_get_embeddings_nextn_rows(params.ctx_tgt, src_row, 1, pending_h[seq_id].data());
+            pending_h_on_dev[seq_id] = false;
+        }
+    }
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool adaptive = false)
         : common_speculative_impl(adaptive ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE : COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2117,6 +2135,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
+        pending_h_on_dev.assign(n_seq, false);
 
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
@@ -2313,7 +2332,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
-                        llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                        ensure_pending_h_dev(seq_id);
                     }
                 }
             }
@@ -2395,9 +2414,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             verify_h_rows[seq_id] = h_rows;
 
             if (dev_rows) {
-                // the rows stay on the device until the next target decode, only the pending row comes to the host
+                // keep the pending row on device (n_batch_tgt + seq_id) via D2D copy
                 verify_row0[seq_id] = h_offset;
-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                stash_pending_h_row(seq_id, h_offset + h_rows - 1);
                 continue;
             }
 
@@ -2467,6 +2486,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             defer.pos.clear();
             defer.seq.clear();
             defer.embd.clear();
+
+            if (dev_rows && pending_h_on_dev[seq_one]) {
+                // chain_graph mixes j == 0 with host zero_embd rows in one batch, so fetch pending_h to host
+                llama_get_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_one, 1, pending_h[seq_one].data());
+            }
 
             std::vector<float> zero_embd(n_embd, 0.0f);
             for (int j = 0; j < n_chain; ++j) {
@@ -2589,7 +2613,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (dev_rows) {
+                ensure_pending_h_dev(seq_id);
+                batch.set_embd_state_row(idx, n_batch_tgt + seq_id);
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
 
@@ -2773,9 +2802,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
         if (dev_rows) {
-            // process() already fetched the last row
+            // process() already copied the last row
             if (i_h != n_rows - 1) {
-                llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+                stash_pending_h_row(seq_id, verify_row0[seq_id] + i_h);
             }
             return;
         }
@@ -2790,7 +2819,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         data.resize(row_bytes);
-        std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
+        if (dev_rows && pending_h_on_dev[seq_id]) {
+            llama_get_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_id, 1, reinterpret_cast<float *>(data.data()));
+        } else {
+            std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
+        }
         return true;
     }
 
@@ -2804,6 +2837,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        pending_h_on_dev[seq_id] = false;
     }
 };
 

@@ -301,6 +301,15 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
+    ggml_tensor * get_kv_cell_pos() const { return kv_cell_pos; }
+    ggml_tensor * get_kv_cell_seq() const { return kv_cell_seq; }
+    ggml_tensor * get_kv_cell_ext() const { return kv_cell_ext; }
+    uint32_t      get_n_swa()       const { return n_swa; }
+    llama_swa_type get_swa_type()   const { return swa_type; }
+    const llama_hparams & get_hparams() const { return hparams; }
+
+    void sync_cell_meta() const;
+
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
     // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
     //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one
@@ -373,6 +382,14 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // persistent device metadata for GPU-built KQ masks
+    ggml_tensor * kv_cell_pos = nullptr; // I32 [kv_size, n_stream]
+    ggml_tensor * kv_cell_seq = nullptr; // I32 [kv_size, 8, n_stream]
+    ggml_tensor * kv_cell_ext = nullptr; // I32 [kv_size, 2, n_stream] (only when n_pos_per_embd > 1)
+
+    mutable bool meta_dirty_all = true;
+    mutable std::vector<std::pair<uint32_t, uint32_t>> meta_dirty_cells;
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
@@ -576,6 +593,14 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    ggml_tensor * get_kv_cell_pos() const { return kv->get_kv_cell_pos(); }
+    ggml_tensor * get_kv_cell_seq() const { return kv->get_kv_cell_seq(); }
+    ggml_tensor * get_kv_cell_ext() const { return kv->get_kv_cell_ext(); }
+    uint32_t      get_n_swa()       const { return kv->get_n_swa(); }
+    llama_swa_type get_swa_type()   const { return kv->get_swa_type(); }
+    const llama_hparams & get_hparams() const { return kv->get_hparams(); }
+
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;

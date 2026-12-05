@@ -431,6 +431,8 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_TOP_K_ROWS,
+        GGML_OP_KQ_MASK,
+        GGML_OP_POOL_MASK,
 
         GGML_OP_UNARY,
 
@@ -2666,6 +2668,46 @@ extern "C" {
             int64_t               n_res,
             int64_t               n_group,
             enum ggml_type        type);
+
+    enum ggml_kq_mask_flags {
+        GGML_KQ_MASK_FLAG_CAUSAL   = 1 << 0,
+        GGML_KQ_MASK_FLAG_IS_2D    = 1 << 1,
+        GGML_KQ_MASK_FLAG_ALIBI    = 1 << 2,
+        GGML_KQ_MASK_FLAG_SWA_FULL = 1 << 3,
+    };
+
+    // Build attention KQ mask on device from KV cell metadata and per-token query metadata.
+    //
+    // cell_pos: [kv_size, n_kv_stream]       i32, cell positions (-1 for empty)
+    // cell_seq: [kv_size, 8, n_kv_stream]    i32, 256-bit seq_id bitmask per cell (8 x uint32_t words)
+    // q_meta:   [6, n_tokens]                i32, per-token: [seq_id, p1, p1_x, p1_y, seq_pos_min, kv_stream]
+    // rows:     [n_kv, n_stream]             i32, optional cell indices per stream (-1 for padding), can be NULL
+    // cell_ext: [kv_size, 2, n_kv_stream]    i32, optional M-RoPE [x, y] per cell (required when IS_2D is set), can be NULL
+    //
+    // res:      [n_kv, n_tokens / n_stream, 1, n_stream] of type (F16 or F32)
+    GGML_API struct ggml_tensor * ggml_kq_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cell_pos,
+            struct ggml_tensor  * cell_seq,
+            struct ggml_tensor  * q_meta,
+            struct ggml_tensor  * rows,
+            struct ggml_tensor  * cell_ext,
+            enum ggml_type        type,
+            int64_t               n_kv,
+            int64_t               n_stream,
+            int32_t               n_swa,
+            int32_t               swa_type,
+            int32_t               flags);
+
+    // Build QSA pool mask on device from per-token visible pool intervals [start, end).
+    //
+    // ranges: [2, n_tokens]  i32, per-token [start, end) range of visible pools (0.0f inside, -inf outside)
+    // res:    [n_pool, n_tokens] of type (F16 or F32)
+    GGML_API struct ggml_tensor * ggml_pool_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ranges,
+            enum ggml_type        type,
+            int64_t               n_pool);
 
     // custom operators
 

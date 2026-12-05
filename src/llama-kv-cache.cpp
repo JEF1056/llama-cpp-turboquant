@@ -645,6 +645,29 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
+        // Allocate persistent device metadata tensors for GPU-built KQ masks once
+        if (kv_cell_pos == nullptr) {
+            ggml_backend_buffer_type_t meta_buft = ggml_backend_cpu_buffer_type();
+            if (offload) {
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                if (dev != nullptr && std::strstr(ggml_backend_dev_name(dev), "CUDA") != nullptr) {
+                    meta_buft = ggml_backend_dev_buffer_type(dev);
+                }
+            }
+            ggml_context * meta_ctx = ctx_for_buft(meta_buft);
+            if (!meta_ctx) {
+                throw std::runtime_error("failed to create ggml context for KV cell metadata tensors");
+            }
+            kv_cell_pos = ggml_new_tensor_2d(meta_ctx, GGML_TYPE_I32, kv_size, n_stream);
+            ggml_format_name(kv_cell_pos, "cache_%scell_pos", name_tag);
+            kv_cell_seq = ggml_new_tensor_3d(meta_ctx, GGML_TYPE_I32, kv_size, 8, n_stream);
+            ggml_format_name(kv_cell_seq, "cache_%scell_seq", name_tag);
+            if (hparams.n_pos_per_embd() > 1) {
+                kv_cell_ext = ggml_new_tensor_3d(meta_ctx, GGML_TYPE_I32, kv_size, 2, n_stream);
+                ggml_format_name(kv_cell_ext, "cache_%scell_ext", name_tag);
+            }
+        }
+
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa_eff, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa_eff, kv_size, n_stream) : nullptr;
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
@@ -902,6 +925,8 @@ void llama_kv_cache::clear(bool data) {
         v_cells[s].reset();
         v_heads[s] = 0;
     }
+    meta_dirty_all = true;
+    meta_dirty_cells.clear();
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -986,6 +1011,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    meta_dirty_all = true;
+    meta_dirty_cells.clear();
+
     return true;
 }
 
@@ -1031,6 +1059,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 cells.seq_add(i, seq_id_dst);
             }
         }
+
+        meta_dirty_all = true;
+        meta_dirty_cells.clear();
 
         return;
     }
@@ -1078,10 +1109,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     v_heads[s1] = v_heads[s0];
-
-    //for (uint32_t s = 0; s < n_stream; ++s) {
-    //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
-    //}
+    meta_dirty_all = true;
+    meta_dirty_cells.clear();
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
@@ -1109,6 +1138,8 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+    meta_dirty_all = true;
+    meta_dirty_cells.clear();
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -1162,6 +1193,8 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+    meta_dirty_all = true;
+    meta_dirty_cells.clear();
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -1201,6 +1234,8 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+    meta_dirty_all = true;
+    meta_dirty_cells.clear();
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -1298,6 +1333,10 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    const bool saved_dirty_all = meta_dirty_all;
+    auto saved_dirty_cells = std::move(meta_dirty_cells);
+    meta_dirty_cells.clear();
+
     llama_kv_cache::slot_info_vec_t res;
 
     struct state_t {
@@ -1355,6 +1394,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             head = it->v_heads_old[s];
         }
     }
+
+    meta_dirty_all = saved_dirty_all;
+    meta_dirty_cells = std::move(saved_dirty_cells);
 
     if (!success) {
         return {};
@@ -1442,6 +1484,8 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             cells.reset_shift();
         }
+        meta_dirty_all = true;
+        meta_dirty_cells.clear();
     }
 
     return updated;
@@ -1724,6 +1768,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
+            }
+
+            if (!meta_dirty_all) {
+                meta_dirty_cells.emplace_back(sinfo.strm[s], idx);
             }
         }
     }
@@ -2669,19 +2717,207 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+void llama_kv_cache::sync_cell_meta() const {
+    if (kv_cell_pos == nullptr || kv_cell_pos->buffer == nullptr || model.no_alloc()) {
+        return;
+    }
+    if (!meta_dirty_all && meta_dirty_cells.empty()) {
+        return;
+    }
+
+    const int64_t kv_size = kv_cell_pos->ne[0];
+
+    auto pack_seq_words = [](const llama_kv_cells::seq_set_t & seq_set, uint32_t words[8]) {
+        for (int w = 0; w < 8; ++w) {
+            uint32_t val = 0;
+            const int base = w * 32;
+            for (int b = 0; b < 32; ++b) {
+                if (seq_set.test(base + b)) {
+                    val |= (1u << b);
+                }
+            }
+            words[w] = val;
+        }
+    };
+
+    if (!meta_dirty_all && meta_dirty_cells.size() > 4096) {
+        meta_dirty_all = true;
+    }
+
+    if (meta_dirty_all) {
+        std::vector<int32_t>  pos_buf(kv_size);
+        std::vector<uint32_t> seq_buf(8 * kv_size);
+        std::vector<int32_t>  ext_buf(kv_cell_ext ? 2 * kv_size : 0);
+
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const auto & cells = v_cells[s];
+            std::fill(seq_buf.begin(), seq_buf.end(), 0);
+            for (int64_t j = 0; j < kv_size; ++j) {
+                if (cells.is_empty((uint32_t) j)) {
+                    pos_buf[j] = -1;
+                    if (kv_cell_ext) {
+                        ext_buf[j]           = 0;
+                        ext_buf[kv_size + j] = 0;
+                    }
+                } else {
+                    pos_buf[j] = cells.pos_get((uint32_t) j);
+                    const auto & seq_set = cells.seq_get_all((uint32_t) j);
+                    uint32_t words[8];
+                    pack_seq_words(seq_set, words);
+                    for (int w = 0; w < 8; ++w) {
+                        seq_buf[w * kv_size + j] = words[w];
+                    }
+                    if (kv_cell_ext) {
+                        const auto & e = cells.ext_get((uint32_t) j);
+                        ext_buf[j]           = e.x;
+                        ext_buf[kv_size + j] = e.y;
+                    }
+                }
+            }
+            ggml_backend_tensor_set(kv_cell_pos, pos_buf.data(), (size_t) s * kv_size * sizeof(int32_t),     kv_size * sizeof(int32_t));
+            ggml_backend_tensor_set(kv_cell_seq, seq_buf.data(), (size_t) s * 8 * kv_size * sizeof(int32_t), 8 * kv_size * sizeof(int32_t));
+            if (kv_cell_ext) {
+                ggml_backend_tensor_set(kv_cell_ext, ext_buf.data(), (size_t) s * 2 * kv_size * sizeof(int32_t), 2 * kv_size * sizeof(int32_t));
+            }
+        }
+
+        meta_dirty_all = false;
+        meta_dirty_cells.clear();
+        return;
+    }
+
+    std::sort(meta_dirty_cells.begin(), meta_dirty_cells.end());
+    meta_dirty_cells.erase(std::unique(meta_dirty_cells.begin(), meta_dirty_cells.end()), meta_dirty_cells.end());
+
+    std::vector<int32_t>  pos_run;
+    std::vector<uint32_t> seq_run[8];
+    std::vector<int32_t>  ext_x_run;
+    std::vector<int32_t>  ext_y_run;
+
+    size_t idx = 0;
+    while (idx < meta_dirty_cells.size()) {
+        const uint32_t strm  = meta_dirty_cells[idx].first;
+        const uint32_t start = meta_dirty_cells[idx].second;
+        uint32_t end = start + 1;
+        while (idx + 1 < meta_dirty_cells.size() &&
+               meta_dirty_cells[idx + 1].first == strm &&
+               meta_dirty_cells[idx + 1].second == end) {
+            ++idx;
+            ++end;
+        }
+        ++idx;
+
+        const uint32_t len = end - start;
+        const auto & cells = v_cells[strm];
+
+        pos_run.resize(len);
+        for (int w = 0; w < 8; ++w) {
+            seq_run[w].resize(len);
+        }
+        if (kv_cell_ext) {
+            ext_x_run.resize(len);
+            ext_y_run.resize(len);
+        }
+
+        for (uint32_t k = 0; k < len; ++k) {
+            const uint32_t j = start + k;
+            if (cells.is_empty(j)) {
+                pos_run[k] = -1;
+                for (int w = 0; w < 8; ++w) {
+                    seq_run[w][k] = 0;
+                }
+                if (kv_cell_ext) {
+                    ext_x_run[k] = 0;
+                    ext_y_run[k] = 0;
+                }
+            } else {
+                pos_run[k] = cells.pos_get(j);
+                const auto & seq_set = cells.seq_get_all(j);
+                uint32_t words[8];
+                pack_seq_words(seq_set, words);
+                for (int w = 0; w < 8; ++w) {
+                    seq_run[w][k] = words[w];
+                }
+                if (kv_cell_ext) {
+                    const auto & e = cells.ext_get(j);
+                    ext_x_run[k] = e.x;
+                    ext_y_run[k] = e.y;
+                }
+            }
+        }
+
+        const size_t pos_off = ((size_t) strm * kv_size + start) * sizeof(int32_t);
+        ggml_backend_tensor_set(kv_cell_pos, pos_run.data(), pos_off, len * sizeof(int32_t));
+        for (int w = 0; w < 8; ++w) {
+            const size_t seq_off = (((size_t) strm * 8 + w) * kv_size + start) * sizeof(uint32_t);
+            ggml_backend_tensor_set(kv_cell_seq, seq_run[w].data(), seq_off, len * sizeof(uint32_t));
+        }
+        if (kv_cell_ext) {
+            const size_t ext_x_off = (((size_t) strm * 2 + 0) * kv_size + start) * sizeof(int32_t);
+            const size_t ext_y_off = (((size_t) strm * 2 + 1) * kv_size + start) * sizeof(int32_t);
+            ggml_backend_tensor_set(kv_cell_ext, ext_x_run.data(), ext_x_off, len * sizeof(int32_t));
+            ggml_backend_tensor_set(kv_cell_ext, ext_y_run.data(), ext_y_off, len * sizeof(int32_t));
+        }
+    }
+
+    meta_dirty_cells.clear();
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
         GGML_ASSERT(n_stream == 1);
 
         const int64_t n_rows   = attn_mask.rows->ne[0];
         const int64_t n_slices = attn_mask.rows->ne[1];
 
         const auto & cells = v_cells[0];
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
         cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+    }
+
+    // GPU-built KQ mask path: sync dirty KV cell metadata and fill small per-token query metadata
+    if (attn_mask.q_meta && attn_mask.q_meta->buffer) {
+        GGML_ASSERT(attn_mask.raw && attn_mask.raw->buffer);
+
+        sync_cell_meta();
+
+        const uint32_t n_tokens = ubatch->n_tokens;
+        const int64_t  n_stream = attn_mask.raw->ne[3];
+        GGML_ASSERT(n_tokens % n_stream == 0);
+        const int64_t  n_tps    = n_tokens / n_stream;
+        const bool     is_2d    = ubatch->is_pos_2d();
+
+        llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+        std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+        uint32_t seq_first[LLAMA_MAX_SEQ];
+        std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, n_tokens);
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+            seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
+        }
+
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.q_meta->buffer));
+        int32_t * qm = (int32_t *) attn_mask.q_meta->data;
+        for (uint32_t s = 0; s < (uint32_t) n_stream; ++s) {
+            for (uint32_t ii = 0; ii < (uint32_t) n_tps; ++ii) {
+                const uint32_t     i      = s * (uint32_t) n_tps + ii;
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                const uint32_t     iq     = attn_mask.block_uniform ? seq_first[seq_id] : i;
+
+                qm[i * 6 + 0] = (int32_t) seq_id;
+                qm[i * 6 + 1] = (int32_t) ubatch->pos[iq];
+                qm[i * 6 + 2] = is_2d ? (int32_t) ubatch->pos[iq + n_tokens * 2] : 0;
+                qm[i * 6 + 3] = is_2d ? (int32_t) ubatch->pos[iq + n_tokens]     : 0;
+                qm[i * 6 + 4] = (int32_t) seq_pos_min[seq_id];
+                qm[i * 6 + 5] = (int32_t) seq_to_stream[seq_id];
+            }
+        }
+        return;
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -3578,6 +3814,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         // Create contiguous slot_info for whole cache restore
+        meta_dirty_all = true;
+        meta_dirty_cells.clear();
         sinfo.s0 = strm;
         sinfo.s1 = strm;
         sinfo.resize(1);

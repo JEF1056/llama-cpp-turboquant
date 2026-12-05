@@ -12867,6 +12867,171 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// GGML_OP_KQ_MASK
+struct test_kq_mask : public test_case {
+    const ggml_type type;
+    const int64_t kv_size;
+    const int64_t n_kv;
+    const int64_t n_tps;
+    const int64_t n_stream;
+    const int32_t n_swa;
+    const int32_t swa_type;
+    const int32_t flags;
+    const bool    use_rows;
+
+    std::string vars() override {
+        return VARS_TO_STR9(type, kv_size, n_kv, n_tps, n_stream, n_swa, swa_type, flags, use_rows);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t) + ggml_type_size(GGML_TYPE_I32) * (kv_size * n_stream * 11 + n_tps * n_stream * 6);
+    }
+
+    test_kq_mask(ggml_type type = GGML_TYPE_F16, int64_t kv_size = 512, int64_t n_kv = 384, int64_t n_tps = 16,
+            int64_t n_stream = 1, int32_t n_swa = 0, int32_t swa_type = 0,
+            int32_t flags = GGML_KQ_MASK_FLAG_CAUSAL, bool use_rows = false)
+        : type(type), kv_size(kv_size), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream),
+          n_swa(n_swa), swa_type(swa_type), flags(flags), use_rows(use_rows) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * kv_cell_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv_size, n_stream);
+        ggml_set_name(kv_cell_pos, "kv_cell_pos");
+
+        ggml_tensor * kv_cell_seq = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, kv_size, 8, n_stream);
+        ggml_set_name(kv_cell_seq, "kv_cell_seq");
+
+        ggml_tensor * q_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 6, n_tps * n_stream);
+        ggml_set_name(q_meta, "q_meta");
+
+        ggml_tensor * kv_rows = nullptr;
+        if (use_rows) {
+            kv_rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
+            ggml_set_name(kv_rows, "kv_rows");
+        }
+
+        ggml_tensor * kv_cell_ext = nullptr;
+        if (flags & GGML_KQ_MASK_FLAG_IS_2D) {
+            kv_cell_ext = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, kv_size, 2, n_stream);
+            ggml_set_name(kv_cell_ext, "kv_cell_ext");
+        }
+
+        ggml_tensor * out = ggml_kq_mask(
+            ctx, kv_cell_pos, kv_cell_seq, q_meta, kv_rows, kv_cell_ext,
+            type, n_kv, n_stream, n_swa, swa_type, flags);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * kv_cell_pos = ggml_get_tensor(ctx, "kv_cell_pos");
+        ggml_tensor * kv_cell_seq = ggml_get_tensor(ctx, "kv_cell_seq");
+        ggml_tensor * q_meta      = ggml_get_tensor(ctx, "q_meta");
+        ggml_tensor * kv_rows     = ggml_get_tensor(ctx, "kv_rows");
+        ggml_tensor * kv_cell_ext = ggml_get_tensor(ctx, "kv_cell_ext");
+
+        std::vector<int32_t> pos_data(kv_size * n_stream, -1);
+        std::vector<uint32_t> seq_data(kv_size * 8 * n_stream, 0);
+        for (int64_t s = 0; s < n_stream; ++s) {
+            const int32_t seq_id = (int32_t) (s == 0 ? 3 : 37); // test word 0 and word 1
+            for (int64_t j = 0; j < n_kv - 17; ++j) {
+                if (j % 19 == 5) {
+                    continue; // leave empty hole (pos == -1, seq == 0)
+                }
+                pos_data[s * kv_size + j] = (int32_t) (j * 2);
+                seq_data[(s * 8 + (seq_id >> 5)) * kv_size + j] = (1u << (seq_id & 31));
+            }
+        }
+        ggml_backend_tensor_set(kv_cell_pos, pos_data.data(), 0, ggml_nbytes(kv_cell_pos));
+        ggml_backend_tensor_set(kv_cell_seq, seq_data.data(), 0, ggml_nbytes(kv_cell_seq));
+
+        if (kv_cell_ext != nullptr) {
+            std::vector<int32_t> ext_data(kv_size * 2 * n_stream, 0);
+            for (int64_t s = 0; s < n_stream; ++s) {
+                for (int64_t j = 0; j < kv_size; ++j) {
+                    ext_data[(s * 2 + 0) * kv_size + j] = (int32_t) (j % 7);
+                    ext_data[(s * 2 + 1) * kv_size + j] = (int32_t) (j % 5);
+                }
+            }
+            ggml_backend_tensor_set(kv_cell_ext, ext_data.data(), 0, ggml_nbytes(kv_cell_ext));
+        }
+
+        if (kv_rows != nullptr) {
+            std::vector<int32_t> rows_data(n_kv * n_stream, -1);
+            for (int64_t s = 0; s < n_stream; ++s) {
+                for (int64_t j = 0; j < n_kv - 5; ++j) {
+                    rows_data[s * n_kv + j] = (int32_t) ((j * 3) % kv_size);
+                }
+            }
+            ggml_backend_tensor_set(kv_rows, rows_data.data(), 0, ggml_nbytes(kv_rows));
+        }
+
+        std::vector<int32_t> qm_data(6 * n_tps * n_stream);
+        for (int64_t s = 0; s < n_stream; ++s) {
+            const int32_t seq_id = (int32_t) (s == 0 ? 3 : 37);
+            const int32_t seq_min = 0;
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                const int64_t i = s * n_tps + ii;
+                qm_data[i * 6 + 0] = seq_id;
+                qm_data[i * 6 + 1] = (int32_t) (n_kv / 2 + ii * 3);
+                qm_data[i * 6 + 2] = (int32_t) (ii % 7);
+                qm_data[i * 6 + 3] = (int32_t) (ii % 5);
+                qm_data[i * 6 + 4] = seq_min;
+                qm_data[i * 6 + 5] = (int32_t) s;
+            }
+        }
+        ggml_backend_tensor_set(q_meta, qm_data.data(), 0, ggml_nbytes(q_meta));
+    }
+};
+
+// GGML_OP_POOL_MASK
+struct test_pool_mask : public test_case {
+    const ggml_type type;
+    const int64_t n_pool;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, n_pool, n_tokens);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t) + 2 * n_tokens * sizeof(int32_t);
+    }
+
+    test_pool_mask(ggml_type type = GGML_TYPE_F16, int64_t n_pool = 512, int64_t n_tokens = 16)
+        : type(type), n_pool(n_pool), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * pool_ranges = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_tokens);
+        ggml_set_name(pool_ranges, "pool_ranges");
+
+        ggml_tensor * out = ggml_pool_mask(ctx, pool_ranges, type, n_pool);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * pool_ranges = ggml_get_tensor(ctx, "pool_ranges");
+        std::vector<int32_t> pr_data(2 * n_tokens);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int32_t p0 = (int32_t) ((i * 37) % std::max<int64_t>(1, n_pool / 2));
+            const int32_t p1 = (i % 5 == 0) ? p0 : std::min<int32_t>((int32_t) n_pool, p0 + 1 + (int32_t) ((i * 73) % std::max<int64_t>(1, n_pool)));
+            pr_data[i * 2 + 0] = p0;
+            pr_data[i * 2 + 1] = p1;
+        }
+        ggml_backend_tensor_set(pool_ranges, pr_data.data(), 0, ggml_nbytes(pool_ranges));
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -13860,6 +14025,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 64, 1, 232, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
+    }
+
+    // kq_mask and pool_mask ops
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_kq_mask(type, 512, 384, 16, 1, 0, 0, GGML_KQ_MASK_FLAG_CAUSAL, false));
+        test_cases.emplace_back(new test_kq_mask(type, 512, 384, 16, 1, 0, 0, 0, false));
+        test_cases.emplace_back(new test_kq_mask(type, 512, 384, 16, 1, 64, 1, GGML_KQ_MASK_FLAG_CAUSAL, false));
+        test_cases.emplace_back(new test_kq_mask(type, 512, 384, 16, 1, 64, 2, GGML_KQ_MASK_FLAG_CAUSAL, false));
+        test_cases.emplace_back(new test_kq_mask(type, 512, 384, 16, 1, 64, 1, GGML_KQ_MASK_FLAG_CAUSAL | GGML_KQ_MASK_FLAG_IS_2D, false));
+        test_cases.emplace_back(new test_kq_mask(type, 512, 384, 16, 1, 64, 1, GGML_KQ_MASK_FLAG_CAUSAL | GGML_KQ_MASK_FLAG_ALIBI, false));
+        test_cases.emplace_back(new test_kq_mask(type, 512, 128, 8, 1, 0, 0, GGML_KQ_MASK_FLAG_CAUSAL, true));
+        test_cases.emplace_back(new test_kq_mask(type, 512, 384, 8, 2, 64, 1, GGML_KQ_MASK_FLAG_CAUSAL, false));
+        test_cases.emplace_back(new test_kq_mask(type, 1001, 777, 1, 1, 128, 1, GGML_KQ_MASK_FLAG_CAUSAL, false));
+
+        test_cases.emplace_back(new test_pool_mask(type, 512, 16));
+        test_cases.emplace_back(new test_pool_mask(type, 1001, 1));
+        test_cases.emplace_back(new test_pool_mask(type, 4096, 33));
     }
 
     // glu ops
