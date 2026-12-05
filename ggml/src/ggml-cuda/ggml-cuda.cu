@@ -5384,7 +5384,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    while (cuda_ctx->cuda_graphs.size() >= 2 && cuda_ctx->cuda_graphs.find(graph_key) == cuda_ctx->cuda_graphs.end()) {
+    while (cuda_ctx->cuda_graphs.size() >= 8 && cuda_ctx->cuda_graphs.find(graph_key) == cuda_ctx->cuda_graphs.end()) {
         auto lru = cuda_ctx->cuda_graphs.begin();
         for (auto c = cuda_ctx->cuda_graphs.begin(); c != cuda_ctx->cuda_graphs.end(); ++c) {
             if (c->second->last_used_time < lru->second->last_used_time) {
